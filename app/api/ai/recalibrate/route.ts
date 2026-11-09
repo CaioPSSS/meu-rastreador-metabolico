@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { runRecalibration } from '@/lib/recalibrationService';
+import { isRequestAuthenticated } from '@/lib/auth';
 
 export const maxDuration = 60;
 
@@ -10,18 +11,11 @@ export const maxDuration = 60;
  * Executa os Steps 1+2 do pipeline (sinais do motor + decisão da IA)
  * sem gerar o relatório narrativo completo.
  *
- * Autenticado via Bearer token (mesmo CRON_SECRET do cron semanal).
- *
- * Uso via curl:
- *   curl -X POST https://meu-rastreador-metabolico.vercel.app/api/ai/recalibrate \
- *     -H "Authorization: Bearer $CRON_SECRET"
+ * Autenticado via sessão do usuário (cookie mt_session) ou Bearer token (CRON_SECRET).
  */
 export async function POST(request: NextRequest) {
   try {
-    const authHeader = request.headers.get('authorization');
-    const expectedToken = process.env.CRON_SECRET;
-
-    if (!expectedToken || authHeader !== `Bearer ${expectedToken}`) {
+    if (!isRequestAuthenticated(request)) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 

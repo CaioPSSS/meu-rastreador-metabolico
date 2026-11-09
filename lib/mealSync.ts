@@ -1,8 +1,10 @@
 import { prisma } from './prisma';
+import { isRecentLocalISODate } from './dateUtils';
+import { recalculateAdaptiveTarget, shouldRecalculate } from './metabolicAlgo';
 
 /**
- * Recalcula o somatório de calorias e proteínas de todas as refeições de uma data
- * e sincroniza no DailyLog correspondente.
+ * Recalcula o somatório de calorias e proteínas de todas as refeições de uma data,
+ * sincroniza no DailyLog correspondente e verifica o gate semanal do motor adaptativo.
  */
 export async function syncDailyLogFromMeals(date: string): Promise<{ totalCalories: number; totalProtein: number }> {
   const meals = await prisma.meal.findMany({
@@ -40,9 +42,32 @@ export async function syncDailyLogFromMeals(date: string): Promise<{ totalCalori
     },
   });
 
+  // Se o dia sincronizado é hoje ou ontem, verifica se o gate semanal permite recalcular a meta
+  if (isRecentLocalISODate(date)) {
+    const [allLogs, settings] = await Promise.all([
+      prisma.dailyLog.findMany({ orderBy: { date: 'desc' }, take: 21 }),
+      prisma.userSettings.findMany(),
+    ]);
+
+    if (allLogs.length >= 14 && settings.length > 0) {
+      const gate = shouldRecalculate(settings[0], allLogs);
+      if (gate.allowed) {
+        const newTarget = recalculateAdaptiveTarget(allLogs, settings);
+        await prisma.userSettings.update({
+          where: { id: 'singleton' },
+          data: {
+            currentCalorieTarget: newTarget,
+            previousCalorieTarget: settings[0].currentCalorieTarget,
+            lastRecalcAt: new Date(),
+            recalcReason: gate.reason,
+          },
+        });
+      }
+    }
+  }
+
   return {
     totalCalories: roundedCalories ?? 0,
     totalProtein: roundedProtein ?? 0,
   };
 }
-

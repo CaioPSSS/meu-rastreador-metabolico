@@ -225,6 +225,7 @@ export default function NutritionOcrModal({
         {imagePreview && (
           <div className="space-y-4">
             <div className="flex gap-4 items-center bg-slate-950/70 p-3 rounded-2xl border border-slate-800">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src={imagePreview}
                 alt="Rótulo nutricional"

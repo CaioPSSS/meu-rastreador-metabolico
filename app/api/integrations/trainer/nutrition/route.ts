@@ -1,19 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
+import { verifyTrainerToken } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET(request: NextRequest) {
   try {
-    const authHeader = request.headers.get('authorization');
-    const allowedTokens = [
-      'dev_sync_secret_metabolic',
-      process.env.ECOSYSTEM_SYNC_SECRET,
-      process.env.CRON_SECRET,
-    ].filter(Boolean);
-
-    const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
-    if (!token || !allowedTokens.includes(token)) {
+    if (!verifyTrainerToken(request)) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 

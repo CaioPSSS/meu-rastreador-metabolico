@@ -15,6 +15,13 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    if (image.length > 4_500_000) {
+      return NextResponse.json(
+        { error: 'Imagem muito grande. Reduza a resolução ou envie uma foto menor.' },
+        { status: 413 }
+      );
+    }
+
     const estimation = await estimateMealFromVision(
       image,
       userContext ? String(userContext).trim() : undefined,

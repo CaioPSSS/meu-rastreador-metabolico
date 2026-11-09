@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, ReactNode } from 'react';
+import { useEffect, useSyncExternalStore, ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 
 interface ModalPortalProps {
@@ -8,12 +8,14 @@ interface ModalPortalProps {
   isOpen: boolean;
 }
 
-export default function ModalPortal({ children, isOpen }: ModalPortalProps) {
-  const [mounted, setMounted] = useState(false);
+const emptySubscribe = () => () => {};
 
-  useEffect(() => {
-    setMounted(true);
-  }, []);
+export default function ModalPortal({ children, isOpen }: ModalPortalProps) {
+  const mounted = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false
+  );
 
   useEffect(() => {
     if (!isOpen) return;

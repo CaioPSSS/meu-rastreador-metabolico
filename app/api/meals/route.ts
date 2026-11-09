@@ -220,6 +220,58 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ item });
     }
 
+    // Ação 3: Adicionar múltiplos itens em lote (ex: Visão Computacional IA)
+    if (action === 'add_items_batch') {
+      const { mealId, date, items } = body;
+
+      if (!mealId || !Array.isArray(items) || items.length === 0) {
+        return NextResponse.json({ error: 'Lista de itens inválida.' }, { status: 400 });
+      }
+
+      interface BatchMealItemInput {
+        name?: string;
+        amount?: number;
+        unit?: string;
+        calories?: number;
+        protein?: number;
+        carbs?: number;
+        fat?: number;
+        fiber?: number | null;
+        foodItemId?: string | null;
+        isQuickAdd?: boolean;
+      }
+
+      const dataToInsert = (items as BatchMealItemInput[])
+        .filter((it) => it && typeof it.name === 'string' && it.name.trim().length > 0)
+        .map((it) => ({
+          mealId: String(mealId),
+          name: String(it.name).trim(),
+          amount: Number(it.amount) || 1,
+          unit: it.unit || 'g',
+          calories: Number(it.calories) || 0,
+          protein: Number(it.protein) || 0,
+          carbs: Number(it.carbs) || 0,
+          fat: Number(it.fat) || 0,
+          fiber: it.fiber !== undefined && it.fiber !== null ? Number(it.fiber) : null,
+          foodItemId: it.foodItemId || null,
+          isQuickAdd: Boolean(it.isQuickAdd),
+        }));
+
+      if (dataToInsert.length === 0) {
+        return NextResponse.json({ error: 'Nenhum item válido para inserir.' }, { status: 400 });
+      }
+
+      await prisma.mealItem.createMany({
+        data: dataToInsert,
+      });
+
+      if (date) {
+        await syncDailyLogFromMeals(date);
+      }
+
+      return NextResponse.json({ success: true, count: dataToInsert.length });
+    }
+
     return NextResponse.json({ error: 'Ação inválida.' }, { status: 400 });
   } catch (err: unknown) {
     console.error('[api/meals POST] Erro:', err);

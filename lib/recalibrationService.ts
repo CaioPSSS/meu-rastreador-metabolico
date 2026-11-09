@@ -81,54 +81,45 @@ async function callOpenRouter(
   apiKey: string,
   userPrompt: string,
 ): Promise<string> {
-  const primaryResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
-      'X-Title': 'Metabolic Tracker Recalibration',
-    },
-    body: JSON.stringify({
-      model: 'deepseek/deepseek-v4-flash',
-      messages: [
-        { role: 'system', content: ARBITER_SYSTEM_PROMPT },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
-  });
+  const models = [
+    process.env.OPENROUTER_MODEL,
+    'deepseek/deepseek-chat-v3-0324',
+    'google/gemini-2.5-flash',
+    'openai/gpt-4o-mini',
+  ].filter((m): m is string => Boolean(m));
 
-  if (primaryResponse.ok) {
-    const result = await primaryResponse.json();
-    const content: string | undefined = result.choices?.[0]?.message?.content;
-    if (content && !result.error) return content;
+  for (const model of models) {
+    try {
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
+          'X-Title': 'Metabolic Tracker Recalibration',
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: ARBITER_SYSTEM_PROMPT },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+      });
+
+      if (response.ok) {
+        const result = await response.json();
+        const content: string | undefined = result.choices?.[0]?.message?.content;
+        if (content && !result.error) return content;
+      } else {
+        console.warn(`[recalibrationService] Modelo ${model} retornou status ${response.status}. Tentando próximo...`);
+      }
+    } catch (err) {
+      console.warn(`[recalibrationService] Erro de rede no modelo ${model}:`, err);
+    }
   }
 
-  console.warn('[recalibrationService] Modelo primário falhou. Tentando fallback...');
-
-  const fallbackResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
-      'X-Title': 'Metabolic Tracker Recalibration (Fallback)',
-    },
-    body: JSON.stringify({
-      model: 'tencent/hy3-preview',
-      messages: [
-        { role: 'system', content: ARBITER_SYSTEM_PROMPT },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
-  });
-
-  if (!fallbackResponse.ok) {
-    throw new Error('[recalibrationService] Ambos os modelos falharam.');
-  }
-
-  const fallbackResult = await fallbackResponse.json();
-  return fallbackResult.choices?.[0]?.message?.content ?? '';
+  throw new Error('[recalibrationService] Todos os modelos do OpenRouter falharam.');
 }
 
 // ---------------------------------------------------------------------------
@@ -178,7 +169,7 @@ export async function runRecalibration(apiKey: string): Promise<{
   const [logs, settings, recentReports] = await Promise.all([
     prisma.dailyLog.findMany({ orderBy: { date: 'desc' }, take: 21 }),
     prisma.userSettings.findUnique({ where: { id: 'singleton' } }),
-    (prisma as any).aiReport.findMany({
+    prisma.aiReport.findMany({
       orderBy: { createdAt: 'desc' },
       take: 3,
       select: { weekSummary: true, createdAt: true },
@@ -240,8 +231,8 @@ export async function runRecalibration(apiKey: string): Promise<{
 
   // 4. Contexto histórico (weekSummaries das últimas 3 semanas)
   const recentSummaries: WeekSummary[] = recentReports
-    .filter((r: any) => r.weekSummary !== null)
-    .map((r: any) => r.weekSummary as WeekSummary);
+    .filter((r) => r.weekSummary !== null)
+    .map((r) => r.weekSummary as unknown as WeekSummary);
 
   // 5. Prompt e chamada à IA
   const userPrompt = buildArbiterPrompt(signals, settings, recentSummaries);

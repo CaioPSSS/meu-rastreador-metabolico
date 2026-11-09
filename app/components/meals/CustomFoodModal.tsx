@@ -39,6 +39,26 @@ export default function CustomFoodModal({
 
   if (!isOpen) return null;
 
+  const resetFields = () => {
+    setName(initialValues?.name || '');
+    setBrand(initialValues?.brand || '');
+    setBarcode(initialValues?.barcode || '');
+    setServingSize(initialValues?.servingSize?.toString() || '100');
+    setServingUnit(initialValues?.servingUnit || 'g');
+    setCalories(initialValues?.calories?.toString() || '');
+    setProtein(initialValues?.protein?.toString() || '');
+    setCarbs(initialValues?.carbs?.toString() || '');
+    setFat(initialValues?.fat?.toString() || '');
+    setFiber(initialValues?.fiber?.toString() || '');
+    setSodium(initialValues?.sodium?.toString() || '');
+    setError('');
+  };
+
+  const handleCloseModal = () => {
+    resetFields();
+    onClose();
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !calories || !protein) {
@@ -74,10 +94,11 @@ export default function CustomFoodModal({
       }
 
       const { food } = await response.json();
+      resetFields();
       onSuccess(food);
       onClose();
-    } catch (err: any) {
-      setError(err.message || 'Erro ao cadastrar.');
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Erro ao cadastrar.');
     } finally {
       setSubmitting(false);
     }
@@ -94,7 +115,7 @@ export default function CustomFoodModal({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseModal}
             className="p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition"
           >
             <X className="h-5 w-5" />
@@ -258,7 +279,7 @@ export default function CustomFoodModal({
           <div className="flex gap-2 pt-2">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleCloseModal}
               className="flex-1 px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold rounded-xl text-sm transition"
             >
               Cancelar

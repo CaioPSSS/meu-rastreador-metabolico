@@ -99,13 +99,17 @@ export default function DailyEntryForm({
   const filledCount = primaryFields.filter(Boolean).length;
   const totalPrimary = primaryFields.length;
 
-  // Aviso de Dia Livre em tempo real
-  const freeDaysThisWeek = logForm.trainingType === 'Livre'
-    ? logs.slice(0, 7).filter((l) => l.trainingType === 'Livre' && l.date !== logForm.date).length
-    : 0;
-
-  const training = TRAINING_OPTIONS.find((t) => t.value === logForm.trainingType);
-  const trainingColor = training?.color ?? 'slate';
+  // Aviso de Dia Livre em tempo real (janela de 7 dias corridos em torno da data selecionada)
+  const freeDaysThisWeek = (() => {
+    if (logForm.trainingType !== 'Livre' || !logForm.date) return 0;
+    const targetMs = new Date(`${logForm.date}T12:00:00Z`).getTime();
+    return logs.filter((l) => {
+      if (l.trainingType !== 'Livre' || l.date === logForm.date) return false;
+      const logMs = new Date(`${l.date}T12:00:00Z`).getTime();
+      const diffDays = Math.abs(targetMs - logMs) / 86_400_000;
+      return diffDays <= 6;
+    }).length;
+  })();
 
   return (
     <section className="glass-card p-5 space-y-5 h-fit">

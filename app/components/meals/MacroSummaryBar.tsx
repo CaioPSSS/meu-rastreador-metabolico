@@ -92,9 +92,9 @@ export default function MacroSummaryBar({
         <div className="h-2.5 w-full bg-slate-800/90 rounded-full overflow-hidden p-0.5 border border-slate-700/40">
           <div
             className={`h-full rounded-full transition-all duration-700 ease-out ${
-              totals.calories > calorieTarget * 1.05
+              totals.calories > adjustedTarget * 1.05
                 ? 'bg-rose-500 shadow-[0_0_10px_rgba(244,63,94,0.5)]'
-                : totals.calories > calorieTarget * 0.9
+                : totals.calories > adjustedTarget * 0.9
                 ? 'bg-amber-400 shadow-[0_0_10px_rgba(251,191,36,0.5)]'
                 : 'bg-gradient-to-r from-emerald-500 to-teal-400 shadow-[0_0_10px_rgba(16,185,129,0.4)]'
             }`}

@@ -1,7 +1,7 @@
 'use client';
 
 import { FormEvent, useEffect, useState } from 'react';
-import { Bell, Flame, TrendingDown, TrendingUp, Heart, Zap } from 'lucide-react';
+import { Bell, Flame, Zap, LogOut } from 'lucide-react';
 import OnboardingForm from './OnboardingForm';
 import DailyEntryForm from './DailyEntryForm';
 import MetabolicCharts from './MetabolicCharts';
@@ -41,6 +41,24 @@ const initialLogForm: LogFormState = {
   mood: 'Regular',
   waistCircumference: '',
 };
+
+function buildLogFormForDate(targetDate: string, logsList: Log[]): LogFormState {
+  const dayLog = logsList.find((l) => l.date === targetDate);
+  if (!dayLog) {
+    return { ...initialLogForm, date: targetDate };
+  }
+  return {
+    date: dayLog.date,
+    weight: dayLog.weight?.toString() || '',
+    caloriesBurned: dayLog.caloriesBurned?.toString() || '',
+    trainingType: dayLog.trainingType || 'Descanso',
+    sleepHours: dayLog.sleepHours?.toString() || '',
+    waterIntake: dayLog.waterIntake?.toString() || '',
+    stressLevel: dayLog.stressLevel?.toString() || '3',
+    mood: dayLog.mood || 'Regular',
+    waistCircumference: dayLog.waistCircumference?.toString() || '',
+  };
+}
 
 interface AiReportSummary {
   id: string;
@@ -222,7 +240,9 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
   );
 
   const [setupForm, setSetupForm] = useState<SetupFormState>(initialSetupForm);
-  const [logForm, setLogForm] = useState(initialLogForm);
+  const [logForm, setLogForm] = useState<LogFormState>(() =>
+    buildLogFormForDate(getLocalISODate(), initialLogs)
+  );
   const [mealTotals, setMealTotals] = useState<MealTotals | null>(null);
   const [clientMessage, setClientMessage] = useState({ type: '', text: '' });
   const [isEditing, setIsEditing] = useState(false);
@@ -230,32 +250,19 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
   const [showModal, setShowModal] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const [syncedLogDate, setSyncedLogDate] = useState<string | null>(null);
-
-  // Sincroniza logForm com o registro do dia existente (ex: vindo do Personal Trainer ou salvo anteriormente)
-  useEffect(() => {
-    if (isEditing) return;
-    const targetDate = logForm.date || getLocalISODate();
-    if (syncedLogDate === targetDate) return;
-
-    const dayLog = logs.find((l) => l.date === targetDate);
-    if (dayLog) {
-      setLogForm({
-        date: dayLog.date,
-        weight: dayLog.weight?.toString() || '',
-        caloriesBurned: dayLog.caloriesBurned?.toString() || '',
-        trainingType: dayLog.trainingType || 'Descanso',
-        sleepHours: dayLog.sleepHours?.toString() || '',
-        waterIntake: dayLog.waterIntake?.toString() || '',
-        stressLevel: dayLog.stressLevel?.toString() || '3',
-        mood: dayLog.mood || 'Regular',
-        waistCircumference: dayLog.waistCircumference?.toString() || '',
-      });
-      setSyncedLogDate(targetDate);
+  const handleLogFormChange = (nextForm: LogFormState) => {
+    if (nextForm.date !== logForm.date) {
+      setIsEditing(false);
+      setLogForm(buildLogFormForDate(nextForm.date, logs));
     } else {
-      setSyncedLogDate(targetDate);
+      setLogForm(nextForm);
     }
-  }, [logs, logForm.date, isEditing, syncedLogDate]);
+  };
+
+  const handleDateChange = (newDate: string) => {
+    setIsEditing(false);
+    setLogForm(buildLogFormForDate(newDate, logs));
+  };
 
   useEffect(() => {
     const loadUnreadReport = async () => {
@@ -283,7 +290,6 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
   const daysToRecalc = settings ? calcDaysToRecalc(settings.lastRecalcAt) : null;
 
   // Procura o log mais recente que tenha calorias registradas.
-  // Se hoje tiver refeições, será hoje. Se hoje ainda não tiver refeições, exibe o último dia com alimentação registrada.
   const latestLogWithNutrition = logs.find((l) => l.caloriesConsumed !== null && l.caloriesConsumed > 0) ?? logs[0] ?? null;
   const latestLog = logs[0] ?? null;
   const activeCalories = latestLogWithNutrition?.caloriesConsumed ?? null;
@@ -339,8 +345,8 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
   };
 
   const resetLogForm = () => {
-    setSyncedLogDate(null);
-    setLogForm({ ...initialLogForm, date: getLocalISODate() });
+    const today = getLocalISODate();
+    setLogForm(buildLogFormForDate(today, logs));
     setIsEditing(false);
     setClientMessage({ type: '', text: '' });
   };
@@ -365,10 +371,13 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
     e.preventDefault();
     setClientMessage({ type: '', text: '' });
 
-    if (logForm.trainingType === 'Livre') {
-      const freeDaysCount = logs
-        .slice(0, 7)
-        .filter((l) => l.trainingType === 'Livre' && l.date !== logForm.date).length;
+    if (logForm.trainingType === 'Livre' && logForm.date) {
+      const targetMs = new Date(`${logForm.date}T12:00:00Z`).getTime();
+      const freeDaysCount = logs.filter((l) => {
+        if (l.trainingType !== 'Livre' || l.date === logForm.date) return false;
+        const logMs = new Date(`${l.date}T12:00:00Z`).getTime();
+        return Math.abs(targetMs - logMs) / 86_400_000 <= 6;
+      }).length;
       if (freeDaysCount >= 1) {
         setClientMessage({ type: 'error', text: 'Atenção: Você já utilizou um Dia Livre nos últimos 7 dias. Foque na constância!' });
         return;
@@ -377,12 +386,11 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
 
     try {
       await addLog(logForm);
-      setSyncedLogDate(null);
       setClientMessage({
         type: 'success',
         text: isEditing ? 'Registro atualizado com sucesso.' : 'Dados computados com sucesso! O algoritmo recalculou seu progresso.',
       });
-      resetLogForm();
+      setIsEditing(false);
     } catch {
       setClientMessage({ type: 'error', text: 'Falha ao salvar o registro. Verifique a conexão e tente novamente.' });
     }
@@ -399,6 +407,14 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
       setShowModal(false);
       setUnreadReport(null);
       setIsSubmitting(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST' });
+    } finally {
+      window.location.href = '/login';
     }
   };
 
@@ -443,6 +459,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
               onClick={() => unreadReport !== null && setShowModal(true)}
               className="relative rounded-full border border-slate-700/70 bg-slate-900/70 p-2.5 text-slate-200 transition-all hover:border-cyan-400 hover:text-cyan-300 hover:scale-105"
               aria-label="Abrir relatório clínico"
+              title="Relatório clínico semanal"
             >
               <Bell className={`h-5 w-5 ${unreadReport ? 'animate-soft-pulse' : ''}`} />
               {unreadReport && (
@@ -462,6 +479,17 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
                 </span>
               )}
             </div>
+
+            {/* Botão Sair */}
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="rounded-full border border-slate-700/70 bg-slate-900/70 p-2.5 text-slate-400 transition-all hover:border-rose-500/50 hover:text-rose-300"
+              aria-label="Encerrar sessão"
+              title="Sair"
+            >
+              <LogOut className="h-4 w-4" />
+            </button>
           </div>
         </div>
 
@@ -528,7 +556,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
       {/* ── Seção de Refeições & Alimentos ─────────────────────────────────── */}
       <MealTracker
         selectedDate={logForm.date || getLocalISODate()}
-        onDateChange={(newDate) => setLogForm((prev) => ({ ...prev, date: newDate }))}
+        onDateChange={handleDateChange}
         calorieTarget={settings.currentCalorieTarget}
         userWeight={latestLog?.weight ?? null}
         caloriesBurned={selectedDayCaloriesBurned}
@@ -540,7 +568,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
       <div className="grid grid-cols-1 xl:grid-cols-[420px_1fr] gap-6">
         <DailyEntryForm
           logForm={logForm}
-          setLogForm={setLogForm}
+          setLogForm={handleLogFormChange}
           onSubmit={handleLogSubmit}
           onReset={resetLogForm}
           isEditing={isEditing}

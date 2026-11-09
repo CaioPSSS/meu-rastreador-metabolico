@@ -1,4 +1,5 @@
 import { DailyLog, UserSettings } from '@prisma/client';
+import { getDaysAgoLocalISODate } from './dateUtils';
 
 type SetupData = {
   age: number;
@@ -83,23 +84,30 @@ export function calculateEWMATrend(logs: DailyLog[], alpha = 0.2): {
     ewmaValues.push({ date: entries[i].date, ewma });
   }
 
-  // Tendência = diferença entre EWMA mais recente e EWMA de 7 dias atrás
-  const latestEwma = ewmaValues[ewmaValues.length - 1].ewma;
-  const latestDate = parseIsoDate(ewmaValues[ewmaValues.length - 1].date);
-  const referenceDate = new Date(latestDate.getTime() - 7 * 86_400_000);
+  // Tendência = diferença entre EWMA mais recente e EWMA de ~7 dias atrás,
+  // dividida pelo intervalo real de dias entre os dois pontos.
+  const latestPoint = ewmaValues[ewmaValues.length - 1];
+  const latestEwma = latestPoint.ewma;
+  const latestDate = parseIsoDate(latestPoint.date);
+  const targetReferenceDate = new Date(latestDate.getTime() - 7 * 86_400_000);
 
   let referenceEwma = ewmaValues[0].ewma;
+  let referenceDateActual = parseIsoDate(ewmaValues[0].date);
   let minDiff = Infinity;
-  for (const point of ewmaValues) {
+
+  for (let i = 0; i < ewmaValues.length - 1; i++) {
+    const point = ewmaValues[i];
     const pointDate = parseIsoDate(point.date);
-    const diff = Math.abs(differenceInDays(pointDate, referenceDate));
+    const diff = Math.abs(differenceInDays(pointDate, targetReferenceDate));
     if (diff < minDiff) {
       minDiff = diff;
       referenceEwma = point.ewma;
+      referenceDateActual = pointDate;
     }
   }
 
-  const trendKgPerDay = (latestEwma - referenceEwma) / 7;
+  const actualDays = Math.max(1, Math.abs(differenceInDays(latestDate, referenceDateActual)));
+  const trendKgPerDay = (latestEwma - referenceEwma) / actualDays;
 
   return { trendKgPerDay, ewmaValues };
 }
@@ -129,11 +137,10 @@ export function shouldRecalculate(
     }
   }
 
-  const fourteenDaysAgo = new Date(now.getTime() - 14 * 86_400_000);
+  const fourteenDaysAgoIso = getDaysAgoLocalISODate(14, now);
   const validWeights = recentLogs.filter((log) => {
-    if (!log.weight) return false;
-    const logDate = parseIsoDate(log.date);
-    return logDate >= fourteenDaysAgo;
+    if (log.weight === null || log.weight === undefined) return false;
+    return log.date >= fourteenDaysAgoIso;
   });
 
   if (validWeights.length < 4) {
@@ -153,7 +160,7 @@ export function shouldRecalculate(
 //   - EWMA ao inves de regressao OLS (mais estavel contra outliers)
 //   - caloriesBurned incorporado como contexto direcional (fator 0.15)
 //   - Constante de energia mista 6200 kcal/kg (mais realista que 7700 puro)
-//   - Zona de estabilidade com criterio OR (antes era AND duplo muito restrito)
+//   - Zona de estabilidade com criterio OR considerando eat-back de exercicio
 //   - Suavizacao 50/50 (era 45/55) — mais conservador por ciclo
 // ---------------------------------------------------------------------------
 export function recalculateAdaptiveTarget(logs: DailyLog[], settings: UserSettings[]): number {
@@ -185,14 +192,14 @@ export function recalculateAdaptiveTarget(logs: DailyLog[], settings: UserSettin
   const ENERGY_PER_KG_MIXED = 6200;
   const realDailyEnergyDelta = trendKgPerDay * ENERGY_PER_KG_MIXED;
 
-  // caloriesBurned como contexto direcional com fator conservador 0.15
-  // (wearables tem erro medio de 25-40%; usamos 15% como sinal direcional apenas)
-  const exerciseCalories = last14Days
-    .filter((l) => l.caloriesBurned && l.caloriesBurned > 0 && l.trainingType !== 'Descanso')
-    .map((l) => l.caloriesBurned as number);
-  const avgExerciseBoost = exerciseCalories.length > 0
-    ? average(exerciseCalories) * 0.15
-    : 0;
+  // caloriesBurned como contexto direcional com fator conservador 0.15 diluído na janela de 14d
+  const totalExerciseCalories = last14Days.reduce((sum, l) => {
+    if (l.caloriesBurned && l.caloriesBurned > 0 && l.trainingType !== 'Descanso') {
+      return sum + l.caloriesBurned;
+    }
+    return sum;
+  }, 0);
+  const avgExerciseBoost = (totalExerciseCalories / Math.max(1, last14Days.length)) * 0.15;
 
   const empiricalTDEE = avgCaloriesIn - realDailyEnergyDelta + avgExerciseBoost;
 
@@ -202,7 +209,7 @@ export function recalculateAdaptiveTarget(logs: DailyLog[], settings: UserSettin
   // Suavizacao 50/50: mais conservador que o anterior 45/55
   const smoothedTarget = Math.round(config.currentCalorieTarget * 0.5 + rawTarget * 0.5);
 
-  // Limite de variacao por ciclo: 200 kcal (era 150; aumentado para correcoes reais)
+  // Limite de variacao por ciclo: 200 kcal
   const maxShift = 200;
   const adjustedTarget = clamp(
     smoothedTarget,
@@ -210,10 +217,13 @@ export function recalculateAdaptiveTarget(logs: DailyLog[], settings: UserSettin
     config.currentCalorieTarget + maxShift,
   );
 
-  // Zona de estabilidade: criterio OR (mais permissivo que AND anterior)
-  // Se tendencia semanal < 100g OU compliance calorico < 80 kcal -> manter meta
+  // Zona de estabilidade: criterio OR considerando o eat-back médio de exercício
   const weeklyTrendGrams = Math.abs(trendKgPerDay * 7 * 1000);
-  const calorieCompliance = Math.abs(avgCaloriesIn - config.currentCalorieTarget);
+  const avgExerciseEatback = average(
+    last14Days.map((l) => Math.round((l.caloriesBurned || 0) * EXERCISE_EATBACK_FACTOR))
+  );
+  const effectiveTarget = config.currentCalorieTarget + avgExerciseEatback;
+  const calorieCompliance = Math.abs(avgCaloriesIn - effectiveTarget);
 
   if (weeklyTrendGrams < 100 || calorieCompliance < 80) {
     return config.currentCalorieTarget;

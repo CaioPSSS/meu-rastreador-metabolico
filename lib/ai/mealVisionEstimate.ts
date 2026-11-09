@@ -99,13 +99,31 @@ Retorne EXCLUSIVAMENTE um objeto JSON válido estruturado exatamente com o segui
   }
 }`;
 
+interface RawAnalyzedItem {
+  nome_alimento?: unknown;
+  preparacao_provavel?: unknown;
+  area_estimada_cm2?: unknown;
+  altura_estimada_cm?: unknown;
+  volume_estimado_cm3?: unknown;
+  densidade_g_cm3?: unknown;
+  massa_estimada_g?: unknown;
+  energia_kcal?: unknown;
+  macronutrientes?: {
+    proteinas_g?: unknown;
+    carboidratos_g?: unknown;
+    gorduras_g?: unknown;
+  };
+}
+
 export async function estimateMealFromVision(
   base64Image: string,
   userContext?: string,
   mealName?: string,
 ): Promise<MealVisionResult> {
   const openRouterKey = process.env.OPENROUTER_API_KEY;
-  const geminiKey = process.env.GEMINI_API_KEY;
+  if (!openRouterKey) {
+    throw new Error('Chave OPENROUTER_API_KEY não configurada no servidor.');
+  }
 
   const formattedImageUrl = base64Image.startsWith('data:')
     ? base64Image
@@ -115,99 +133,54 @@ export async function estimateMealFromVision(
     userContext ? `\n\nPISTA / CONTEXTO INFORMADO PELO USUÁRIO: "${userContext}"` : ''
   }`;
 
-  // ── Tentativa 1: OpenRouter (Modelos Multimodais: Google Gemini 3.6 / 2.5 Flash)
-  if (openRouterKey) {
-    const primaryModels = [
-      'google/gemini-3.6-flash',
-      'google/gemini-2.5-flash',
-      'google/gemini-2.5-flash-lite',
-      'anthropic/claude-sonnet-4.6',
-      'minimax/minimax-m3',
-    ];
+  const models = [
+    process.env.OPENROUTER_VISION_MODEL,
+    'google/gemini-2.5-flash',
+    'google/gemini-2.0-flash-001',
+    'anthropic/claude-3.5-sonnet',
+    'openai/gpt-4o-mini',
+  ].filter((m): m is string => Boolean(m));
 
-    for (const model of primaryModels) {
-      try {
-        const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${openRouterKey}`,
-            'Content-Type': 'application/json',
-            'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
-            'X-Title': 'Metabolic Tracker Meal Vision',
-          },
-          body: JSON.stringify({
-            model,
-            messages: [
-              { role: 'system', content: VISION_SYSTEM_PROMPT },
-              {
-                role: 'user',
-                content: [
-                  { type: 'text', text: promptText },
-                  { type: 'image_url', image_url: { url: formattedImageUrl } },
-                ],
-              },
-            ],
-          }),
-        });
-
-        if (response.ok) {
-          const result = await response.json();
-          const content = result.choices?.[0]?.message?.content;
-          if (content) {
-            const parsed = parseMealVisionJson(content);
-            if (parsed && parsed.components.length > 0) {
-              return parsed;
-            }
-          }
-        } else {
-          const errBody = await response.text();
-          console.warn(`[mealVisionEstimate] Modelo ${model} retornou status ${response.status}:`, errBody);
-        }
-      } catch (modelErr) {
-        console.warn(`[mealVisionEstimate] Modelo ${model} falhou, tentando próximo:`, modelErr);
-      }
-    }
-  }
-
-  // ── Tentativa 2: Direct Google Gemini API se GEMINI_API_KEY configurada
-  if (geminiKey) {
+  for (const model of models) {
     try {
-      const rawBase64 = base64Image.replace(/^data:image\/[a-z]+;base64,/, '');
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${geminiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [
-              {
-                parts: [
-                  { text: `${VISION_SYSTEM_PROMPT}\n\n${promptText}` },
-                  {
-                    inline_data: {
-                      mime_type: 'image/jpeg',
-                      data: rawBase64,
-                    },
-                  },
-                ],
-              },
-            ],
-          }),
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${openRouterKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
+          'X-Title': 'Metabolic Tracker Meal Vision',
         },
-      );
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: VISION_SYSTEM_PROMPT },
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: promptText },
+                { type: 'image_url', image_url: { url: formattedImageUrl } },
+              ],
+            },
+          ],
+        }),
+      });
 
       if (response.ok) {
         const result = await response.json();
-        const text = result.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) {
-          const parsed = parseMealVisionJson(text);
+        const content = result.choices?.[0]?.message?.content;
+        if (content) {
+          const parsed = parseMealVisionJson(content);
           if (parsed && parsed.components.length > 0) {
             return parsed;
           }
         }
+      } else {
+        const errBody = await response.text();
+        console.warn(`[mealVisionEstimate] Modelo ${model} retornou status ${response.status}:`, errBody);
       }
-    } catch (geminiErr) {
-      console.error('[mealVisionEstimate] Direct Gemini API falhou:', geminiErr);
+    } catch (modelErr) {
+      console.warn(`[mealVisionEstimate] Modelo ${model} falhou, tentando próximo:`, modelErr);
     }
   }
 
@@ -222,8 +195,8 @@ function parseMealVisionJson(rawContent: string): MealVisionResult | null {
     if (!jsonMatch) return null;
     const data = JSON.parse(jsonMatch[0]);
 
-    const rawItems = Array.isArray(data.itens_analisados) ? data.itens_analisados : [];
-    const components: AnalyzedFoodComponent[] = rawItems.map((item: any) => ({
+    const rawItems: RawAnalyzedItem[] = Array.isArray(data.itens_analisados) ? data.itens_analisados : [];
+    const components: AnalyzedFoodComponent[] = rawItems.map((item) => ({
       name: String(item.nome_alimento || 'Alimento Identificado'),
       preparation: item.preparacao_provavel ? String(item.preparacao_provavel) : undefined,
       areaCm2: Number(item.area_estimada_cm2) || undefined,

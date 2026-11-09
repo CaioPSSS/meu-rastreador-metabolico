@@ -18,6 +18,7 @@ import MealVisionModal from './MealVisionModal';
 import QuickAddModal from './QuickAddModal';
 import CustomFoodModal from './CustomFoodModal';
 import { CatalogFoodItem } from '@/lib/foodCatalog/search';
+import { getLocalISODate } from '@/lib/dateUtils';
 
 export interface MealTotals {
   calories: number;
@@ -93,8 +94,30 @@ export default function MealTracker({
   }, [onTotalsChange]);
 
   useEffect(() => {
-    void loadMeals(selectedDate);
-  }, [selectedDate, loadMeals]);
+    let ignore = false;
+    const fetchInitialMeals = async () => {
+      try {
+        const res = await fetch(`/api/meals?date=${selectedDate}`);
+        if (!ignore && res.ok) {
+          const data = await res.json();
+          setMeals(data.meals || []);
+          const loadedTotals = data.totals || { calories: 0, protein: 0, carbs: 0, fat: 0, fiber: 0 };
+          setTotals(loadedTotals);
+          if (onTotalsChange) {
+            onTotalsChange(loadedTotals);
+          }
+        }
+      } catch (err) {
+        if (!ignore) console.error('Erro ao carregar refeições:', err);
+      } finally {
+        if (!ignore) setLoading(false);
+      }
+    };
+    void fetchInitialMeals();
+    return () => {
+      ignore = true;
+    };
+  }, [selectedDate, onTotalsChange]);
 
   const handleMealsChanged = async () => {
     await loadMeals(selectedDate);
@@ -169,7 +192,7 @@ export default function MealTracker({
     }
   };
 
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getLocalISODate();
   const isToday = selectedDate === todayIso;
 
   return (

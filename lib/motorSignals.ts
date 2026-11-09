@@ -1,5 +1,6 @@
 import { DailyLog, UserSettings } from '@prisma/client';
-import { calculateEWMATrend } from './metabolicAlgo';
+import { calculateEWMATrend, EXERCISE_EATBACK_FACTOR } from './metabolicAlgo';
+import { getDaysAgoLocalISODate } from './dateUtils';
 
 // ---------------------------------------------------------------------------
 // Tipos exportados — usados pelo cron, pelo endpoint manual e pelo dashboard
@@ -11,7 +12,7 @@ export interface MotorSignals {
   tdeeEmpirical: number | null;
   weightTrendKgPerWeek: number | null;
   avgCaloriesIn: number | null;
-  calorieCompliance: number;   // % de dias com consumo dentro de ±150 kcal da meta
+  calorieCompliance: number;   // % de dias com consumo dentro de ±150 kcal da meta ajustada com exercício
   avgProteinPerKg: number | null;
   weightEntriesCount: number;
   calorieEntriesCount: number;
@@ -42,10 +43,6 @@ function safeAvg(values: number[]): number | null {
   return values.reduce((s, v) => s + v, 0) / values.length;
 }
 
-function parseIso(date: string): Date {
-  return new Date(`${date}T00:00:00Z`);
-}
-
 // ---------------------------------------------------------------------------
 // computeMotorSignals
 //
@@ -62,11 +59,10 @@ export function computeMotorSignals(
   logs: DailyLog[],
   settings: UserSettings,
 ): MotorSignals {
-  const now = new Date();
-  const fourteenDaysAgo = new Date(now.getTime() - 14 * 86_400_000);
+  const fourteenDaysAgoIso = getDaysAgoLocalISODate(14);
 
   const sorted = [...logs].sort((a, b) => a.date.localeCompare(b.date));
-  const last14 = sorted.filter((l) => parseIso(l.date) >= fourteenDaysAgo);
+  const last14 = sorted.filter((l) => l.date >= fourteenDaysAgoIso);
   const last21 = sorted.slice(-21);
 
   const recentWeights = last14.filter((l) => l.weight !== null);
@@ -107,17 +103,32 @@ export function computeMotorSignals(
   const calValues = recentCalLogs.map((l) => l.caloriesConsumed as number);
   const avgCaloriesIn = safeAvg(calValues);
 
-  // TDEE empírico: avgCal - (trendKgPerDay × 6200 kcal/kg de tecido misto)
+  // Dados de exercício para contexto da IA árbitro e TDEE empírico
+  const trainingLogs = last14.filter(
+    (l) => l.caloriesBurned && l.caloriesBurned > 0 && l.trainingType !== 'Descanso'
+  );
+  const trainingDaysCount = trainingLogs.length;
+  const exerciseBurnValues = trainingLogs.map((l) => l.caloriesBurned as number);
+  const avgExerciseBurn = safeAvg(exerciseBurnValues);
+
+  const totalExerciseCalories = exerciseBurnValues.reduce((s, v) => s + v, 0);
+  const avgExerciseBoost = (totalExerciseCalories / Math.max(1, last14.length)) * 0.15;
+
+  // TDEE empírico: avgCal - (trendKgPerDay × 6200 kcal/kg de tecido misto) + boost direcional de exercício
   const ENERGY_PER_KG_MIXED = 6200;
   const tdeeEmpirical = avgCaloriesIn !== null
-    ? Math.round(avgCaloriesIn - trendKgPerDay * ENERGY_PER_KG_MIXED)
+    ? Math.round(avgCaloriesIn - trendKgPerDay * ENERGY_PER_KG_MIXED + avgExerciseBoost)
     : null;
 
-  // Compliance calórico: % de dias dentro de ±150 kcal da meta atual
-  const target = settings.currentCalorieTarget;
-  const compliantDays = calValues.filter((c) => Math.abs(c - target) <= 150).length;
-  const calorieCompliance = calValues.length > 0
-    ? Math.round((compliantDays / calValues.length) * 100)
+  // Compliance calórico: % de dias dentro de ±150 kcal da meta diária ajustada com eat-back (65%)
+  const baseTarget = settings.currentCalorieTarget;
+  const compliantDays = recentCalLogs.filter((l) => {
+    const dayBonus = Math.round((l.caloriesBurned || 0) * EXERCISE_EATBACK_FACTOR);
+    const effectiveDayTarget = baseTarget + dayBonus;
+    return Math.abs((l.caloriesConsumed as number) - effectiveDayTarget) <= 150;
+  }).length;
+  const calorieCompliance = recentCalLogs.length > 0
+    ? Math.round((compliantDays / recentCalLogs.length) * 100)
     : 0;
 
   // Proteína média por kg de peso
@@ -133,14 +144,6 @@ export function computeMotorSignals(
     avgProtein !== null && avgWeight !== null && avgWeight > 0
       ? parseFloat((avgProtein / avgWeight).toFixed(2))
       : null;
-
-  // Dados de exercício para contexto da IA árbitro
-  const trainingLogs = last14.filter(
-    (l) => l.caloriesBurned && l.caloriesBurned > 0 && l.trainingType !== 'Descanso'
-  );
-  const trainingDaysCount = trainingLogs.length;
-  const exerciseBurnValues = trainingLogs.map((l) => l.caloriesBurned as number);
-  const avgExerciseBurn = safeAvg(exerciseBurnValues);
 
   return {
     tdeeEmpirical,
@@ -192,7 +195,7 @@ export function buildWeekSummary(
     v !== null ? parseFloat(v.toFixed(decimals)) : null;
 
   return {
-    weekOf: last7[0]?.date ?? new Date().toISOString().slice(0, 10),
+    weekOf: last7[0]?.date ?? getDaysAgoLocalISODate(0),
     avgCalories: fmt(safeAvg(calValues), 0),
     avgProteinG: fmt(avgProtein, 1),
     avgProteinPerKg,

@@ -3,6 +3,7 @@ import { prisma } from '@/lib/prisma';
 import { Prisma } from '@prisma/client';
 import { runRecalibration } from '@/lib/recalibrationService';
 import { buildWeekSummary, computeMotorSignals } from '@/lib/motorSignals';
+import { safeCompare } from '@/lib/auth';
 
 export const maxDuration = 300;
 
@@ -59,73 +60,59 @@ async function callOpenRouterNarrative(
   apiKey: string,
   userPrompt: string,
 ): Promise<string> {
-  const primaryResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
-      'X-Title': 'Metabolic Tracker AI Cron',
-    },
-    body: JSON.stringify({
-      model: 'deepseek/deepseek-v4-flash',
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
-  });
+  const models = [
+    process.env.OPENROUTER_MODEL,
+    'deepseek/deepseek-chat-v3-0324',
+    'google/gemini-2.5-flash',
+    'openai/gpt-4o-mini',
+  ].filter((m): m is string => Boolean(m));
 
-  if (primaryResponse.ok) {
-    const result = await primaryResponse.json();
-    console.log('[cron/ai-analysis] Resposta primária:', JSON.stringify({
-      model: result.model,
-      hasChoices: Array.isArray(result.choices),
-      contentLength: result.choices?.[0]?.message?.content?.length ?? 0,
-      error: result.error ?? null,
-    }));
-    const content: string | undefined = result.choices?.[0]?.message?.content;
-    if (content && !result.error) return content;
+  const errors: string[] = [];
+
+  for (const model of models) {
+    try {
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
+          'X-Title': 'Metabolic Tracker AI Cron',
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: SYSTEM_PROMPT },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+      });
+
+      if (response.ok) {
+        const result = await response.json();
+        console.log('[cron/ai-analysis] Resposta OpenRouter:', JSON.stringify({
+          model: result.model || model,
+          hasChoices: Array.isArray(result.choices),
+          contentLength: result.choices?.[0]?.message?.content?.length ?? 0,
+          error: result.error ?? null,
+        }));
+        const content: string | undefined = result.choices?.[0]?.message?.content;
+        if (content && !result.error) return content;
+        if (result.error) {
+          errors.push(`${model}: ${JSON.stringify(result.error)}`);
+        }
+      } else {
+        const errText = await response.text();
+        errors.push(`${model} (${response.status}): ${errText.slice(0, 150)}`);
+        console.warn(`[cron/ai-analysis] Modelo ${model} retornou status ${response.status}. Tentando próximo...`);
+      }
+    } catch (err) {
+      errors.push(`${model}: ${String(err).slice(0, 150)}`);
+      console.warn(`[cron/ai-analysis] Erro no modelo ${model}:`, err);
+    }
   }
 
-  console.warn('[cron/ai-analysis] Modelo primário falhou. Tentando fallback...');
-
-  const fallbackResponse = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
-      'X-Title': 'Metabolic Tracker AI Cron (Fallback)',
-    },
-    body: JSON.stringify({
-      model: 'tencent/hy3-preview',
-      messages: [
-        { role: 'system', content: SYSTEM_PROMPT },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
-  });
-
-  if (!fallbackResponse.ok) {
-    const err = await fallbackResponse.text();
-    throw new Error(`Ambos os modelos falharam. Fallback: ${err.slice(0, 300)}`);
-  }
-
-  const fallbackResult = await fallbackResponse.json();
-  console.log('[cron/ai-analysis] Resposta fallback:', JSON.stringify({
-    model: fallbackResult.model,
-    contentLength: fallbackResult.choices?.[0]?.message?.content?.length ?? 0,
-    error: fallbackResult.error ?? null,
-  }));
-
-  if (fallbackResult.error) {
-    throw new Error(`Fallback retornou erro: ${JSON.stringify(fallbackResult.error)}`);
-  }
-
-  const fallbackContent: string | undefined = fallbackResult.choices?.[0]?.message?.content;
-  if (!fallbackContent) throw new Error('Fallback não retornou conteúdo.');
-  return fallbackContent;
+  throw new Error(`Todos os modelos do OpenRouter falharam: ${errors.join(' | ')}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -142,8 +129,9 @@ export async function GET(request: NextRequest) {
   try {
     const authHeader = request.headers.get('authorization');
     const expectedToken = process.env.CRON_SECRET;
+    const providedToken = authHeader?.replace(/^Bearer\s+/i, '').trim() ?? '';
 
-    if (!expectedToken || authHeader !== `Bearer ${expectedToken}`) {
+    if (!expectedToken || !providedToken || !safeCompare(providedToken, expectedToken)) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 

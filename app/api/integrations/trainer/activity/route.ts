@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { syncDailyLogFromMeals } from '@/lib/mealSync';
+import { verifyTrainerToken } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
 
@@ -19,20 +20,13 @@ interface ActivitySyncPayload {
 export async function POST(request: NextRequest) {
   try {
     // 1. Validação de segurança via Bearer Token
-    const authHeader = request.headers.get('authorization');
-    const allowedTokens = [
-      'dev_sync_secret_metabolic',
-      process.env.ECOSYSTEM_SYNC_SECRET,
-      process.env.CRON_SECRET,
-    ].filter(Boolean);
-
-    const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
-    if (!token || !allowedTokens.includes(token)) {
+    if (!verifyTrainerToken(request)) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
     const body: ActivitySyncPayload = await request.json();
-    let { date, caloriesBurned, trainingType, sleepHours, bodyWeightKg, stressLevel } = body;
+    const { date, caloriesBurned, sleepHours, bodyWeightKg, stressLevel } = body;
+    let { trainingType } = body;
 
     if (!date) {
       return NextResponse.json({ error: 'Campo date é obrigatório (YYYY-MM-DD)' }, { status: 400 });

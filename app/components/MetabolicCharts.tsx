@@ -19,6 +19,38 @@ interface MetabolicChartsProps {
   settings: Settings;
 }
 
+interface TooltipPayloadEntry {
+  name?: string;
+  value?: number | string;
+  color?: string;
+}
+
+interface CustomTooltipProps {
+  active?: boolean;
+  payload?: TooltipPayloadEntry[];
+  label?: string;
+}
+
+function CustomTooltip({ active, payload, label }: CustomTooltipProps) {
+  if (active && payload && payload.length) {
+    return (
+      <div className="bg-slate-900/90 border border-slate-700 p-3 rounded-xl shadow-xl backdrop-blur-md">
+        <p className="text-slate-300 font-semibold mb-2 text-sm">{label}</p>
+        {payload.map((entry, index) => (
+          <div key={index} className="flex items-center gap-2 text-sm">
+            <div className="w-2 h-2 rounded-full" style={{ backgroundColor: entry.color }} />
+            <span className="text-slate-400">{entry.name}:</span>
+            <span className="font-medium text-white">{entry.value}</span>
+          </div>
+        ))}
+      </div>
+    );
+  }
+  return null;
+}
+
+const TIME_WINDOWS: ReadonlyArray<7 | 14 | 30> = [7, 14, 30];
+
 export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps) {
   const [timeWindow, setTimeWindow] = useState<7 | 14 | 30>(14);
 
@@ -71,34 +103,56 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
   }
 
   // ── 2. Balanço Energético Acumulado ────────────────────────────────────────
-  let cumulativeDeficit = 0;
-  const deficitData = recentLogs.map((log) => {
-    const exerciseBonus = Math.round((log.caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR);
-    const adjustedDayTarget = settings.currentCalorieTarget + exerciseBonus;
-    const deficit = log.caloriesConsumed !== null ? adjustedDayTarget - log.caloriesConsumed : 0;
-    cumulativeDeficit += deficit;
-    return {
-      date: formatDateShort(log.date),
-      'Déficit Diário': deficit,
-      'Acúmulo Termodinâmico': parseFloat(cumulativeDeficit.toFixed(0)),
-    };
-  });
+  const { deficitData, totalDeficit } = recentLogs.reduce<{
+    deficitData: Array<{
+      date: string;
+      'Déficit Diário': number;
+      'Acúmulo Termodinâmico': number;
+    }>;
+    totalDeficit: number;
+  }>(
+    (acc, log) => {
+      const exerciseBonus = Math.round((log.caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR);
+      const adjustedDayTarget = settings.currentCalorieTarget + exerciseBonus;
+      const deficit = log.caloriesConsumed !== null ? adjustedDayTarget - log.caloriesConsumed : 0;
+      const nextTotal = acc.totalDeficit + deficit;
+      acc.deficitData.push({
+        date: formatDateShort(log.date),
+        'Déficit Diário': deficit,
+        'Acúmulo Termodinâmico': parseFloat(nextTotal.toFixed(0)),
+      });
+      acc.totalDeficit = nextTotal;
+      return acc;
+    },
+    { deficitData: [], totalDeficit: 0 }
+  );
+
   // Gordura estimada usa 6200 kcal/kg (tecido misto) em vez de 7700
-  const estimatedFatLossKg = parseFloat((cumulativeDeficit / ENERGY_PER_KG_MIXED).toFixed(2));
+  const estimatedFatLossKg = parseFloat((totalDeficit / ENERGY_PER_KG_MIXED).toFixed(2));
 
   // ── 3. Radar de Recuperação (Últimos 7 dias sempre) ────────────────────────
   const recoveryWindow = orderedLogs.slice(-7);
   const sleepValues = recoveryWindow.map((l) => l.sleepHours).filter((v): v is number => v !== null);
   const waterValues = recoveryWindow.map((l) => l.waterIntake).filter((v): v is number => v !== null);
   const stressValues = recoveryWindow.map((l) => l.stressLevel).filter((v): v is number => v !== null);
-  const calValues = recoveryWindow.map((l) => l.caloriesConsumed).filter((v): v is number => v !== null);
+  const logsWithCalories7d = recoveryWindow.filter((l): l is Log & { caloriesConsumed: number } => l.caloriesConsumed !== null);
 
   const sleepScore = clampScore((average(sleepValues) / SLEEP_TARGET_H) * 100);
   const waterScore = clampScore((average(waterValues) / WATER_TARGET_ML) * 100);
   const stressScore = stressValues.length ? clampScore(100 - (average(stressValues) - 1) * 20) : 50;
-  const adherenceScore = calValues.length
-    ? clampScore(100 - (Math.abs(average(calValues) - settings.currentCalorieTarget) / settings.currentCalorieTarget) * 100)
-    : 50;
+
+  let adherenceScore = 50;
+  if (logsWithCalories7d.length > 0) {
+    const avgConsumed7d = average(logsWithCalories7d.map((l) => l.caloriesConsumed));
+    const avgAdjustedTarget7d = average(
+      logsWithCalories7d.map(
+        (l) => settings.currentCalorieTarget + Math.round((l.caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR)
+      )
+    );
+    adherenceScore = clampScore(
+      100 - (Math.abs(avgConsumed7d - avgAdjustedTarget7d) / Math.max(1, avgAdjustedTarget7d)) * 100
+    );
+  }
 
   const recoveryScore = Math.round((sleepScore + waterScore + stressScore + adherenceScore) / 4);
 
@@ -113,54 +167,47 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
   const latestWeight = lastLogWithWeight?.value ?? 70;
   const targetProtein = Math.round(latestWeight * PROTEIN_MIN_PER_KG);
 
-  const macrosData = recentLogs.map(log => ({
+  const macrosData = recentLogs.map((log) => ({
     date: formatDateShort(log.date),
     'Kcal Consumida': log.caloriesConsumed ?? 0,
     'Proteína (g)': log.proteinConsumed ?? 0,
   }));
 
   // ── 5. Tendência de Cintura ────────────────────────────────────────────────
-  const waistValues = orderedLogs.map(l => typeof l.waistCircumference === 'number' ? l.waistCircumference : null);
+  const waistValues = orderedLogs.map((l) => (typeof l.waistCircumference === 'number' ? l.waistCircumference : null));
   const waistEma = calculateEMAForChart(waistValues, 5); // EMA mais rápida para cintura
   const waistData = recentLogs.map((log) => {
-    const origIndex = orderedLogs.findIndex(l => l.date === log.date);
+    const origIndex = orderedLogs.findIndex((l) => l.date === log.date);
     return {
       date: formatDateShort(log.date),
       'Cintura Real': log.waistCircumference,
       'Cintura Tendência': waistEma[origIndex],
     };
   });
-  const hasWaistData = waistValues.filter(v => v !== null).length >= 3;
+  const hasWaistData = waistValues.filter((v) => v !== null).length >= 3;
 
-  // ── Variação de Peso KPI (7 dias) ──────────────────────────────────────────
+  // ── Variação de Peso KPI (7 dias reais por data) ───────────────────────────
   const validWeights = orderedLogs.filter((l): l is Log & { weight: number } => typeof l.weight === 'number');
-  let weightChange7d = null;
+  let weightChange7d: number | null = null;
   if (validWeights.length >= 2) {
-    // Array está em ordem crescente (antigo->recente), variação = último - um de 7 dias atrás
     const lastW = validWeights[validWeights.length - 1];
-    // Pega o peso mais próximo de 7 logs atrás, ou o primeiro se não tiver 7
-    const prevW = validWeights[Math.max(0, validWeights.length - 8)];
+    const lastDateMs = new Date(`${lastW.date}T12:00:00Z`).getTime();
+    const targetPrevMs = lastDateMs - 7 * 86_400_000;
+
+    let prevW = validWeights[0];
+    let minDiff = Math.abs(new Date(`${prevW.date}T12:00:00Z`).getTime() - targetPrevMs);
+
+    for (let i = 0; i < validWeights.length - 1; i++) {
+      const candidate = validWeights[i];
+      const diff = Math.abs(new Date(`${candidate.date}T12:00:00Z`).getTime() - targetPrevMs);
+      if (diff <= minDiff) {
+        minDiff = diff;
+        prevW = candidate;
+      }
+    }
+
     weightChange7d = parseFloat((lastW.weight - prevW.weight).toFixed(1));
   }
-
-  // ── Custom Tooltip ─────────────────────────────────────────────────────────
-  const CustomTooltip = ({ active, payload, label }: any) => {
-    if (active && payload && payload.length) {
-      return (
-        <div className="bg-slate-900/90 border border-slate-700 p-3 rounded-xl shadow-xl backdrop-blur-md">
-          <p className="text-slate-300 font-semibold mb-2 text-sm">{label}</p>
-          {payload.map((entry: any, index: number) => (
-            <div key={index} className="flex items-center gap-2 text-sm">
-              <div className="w-2 h-2 rounded-full" style={{ backgroundColor: entry.color }} />
-              <span className="text-slate-400">{entry.name}:</span>
-              <span className="font-medium text-white">{entry.value}</span>
-            </div>
-          ))}
-        </div>
-      );
-    }
-    return null;
-  };
 
   return (
     <div className="space-y-6">
@@ -171,7 +218,7 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
         <div className="glass-card p-5 group hover:border-emerald-500/40">
           <div className="flex justify-between items-start">
             <div>
-              <p className="text-[10px] uppercase text-slate-400 tracking-widest font-semibold">TDEE Empírico</p>
+              <p className="text-[10px] uppercase text-slate-400 tracking-widest font-semibold">Meta Calórica Base</p>
               <p className="mt-2 text-3xl font-black text-emerald-400 drop-shadow-[0_0_8px_rgba(52,211,153,0.3)]">
                 {settings.currentCalorieTarget}
               </p>
@@ -180,7 +227,7 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
               <Flame className="h-5 w-5" />
             </div>
           </div>
-          <p className="mt-3 text-xs text-slate-500 font-medium">Motor adaptativo ativo</p>
+          <p className="mt-3 text-xs text-slate-500 font-medium">Motor adaptativo ativo (+65% treino)</p>
         </div>
 
         {/* Card 2: Peso 7d */}
@@ -241,10 +288,10 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
           Análise Visual
         </h3>
         <div className="flex bg-slate-900/80 rounded-lg p-1 border border-slate-700/50">
-          {[7, 14, 30].map((d) => (
+          {TIME_WINDOWS.map((d) => (
             <button
               key={d}
-              onClick={() => setTimeWindow(d as any)}
+              onClick={() => setTimeWindow(d)}
               className={`px-3 py-1 text-xs font-semibold rounded-md transition-all ${
                 timeWindow === d
                   ? 'bg-slate-700 text-white shadow-sm'

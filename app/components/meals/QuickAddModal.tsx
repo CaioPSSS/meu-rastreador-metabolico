@@ -35,6 +35,20 @@ export default function QuickAddModal({
 
   if (!isOpen) return null;
 
+  const resetFields = () => {
+    setName('');
+    setCalories('');
+    setProtein('');
+    setCarbs('');
+    setFat('');
+    setError(null);
+  };
+
+  const handleCloseModal = () => {
+    resetFields();
+    onClose();
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!calories) {
@@ -68,6 +82,7 @@ export default function QuickAddModal({
         throw new Error('Falha ao adicionar item.');
       }
 
+      resetFields();
       onSuccess();
       onClose();
     } catch (err: unknown) {
@@ -89,7 +104,7 @@ export default function QuickAddModal({
             </div>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleCloseModal}
               className="p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition"
             >
               <X className="h-5 w-5" />
@@ -186,7 +201,7 @@ export default function QuickAddModal({
             <div className="flex gap-2 pt-2">
               <button
                 type="button"
-                onClick={onClose}
+                onClick={handleCloseModal}
                 className="flex-1 px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold rounded-xl text-sm transition"
               >
                 Cancelar

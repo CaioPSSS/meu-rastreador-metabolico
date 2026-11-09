@@ -10,3 +10,19 @@ export function getYesterdayLocalISODate(): string {
   yesterday.setDate(yesterday.getDate() - 1);
   return getLocalISODate(yesterday);
 }
+
+export function getDaysAgoLocalISODate(days: number, fromDate = new Date()): string {
+  const d = new Date(fromDate);
+  d.setDate(d.getDate() - days);
+  return getLocalISODate(d);
+}
+
+/**
+ * Verifica se uma data ISO ('YYYY-MM-DD') corresponde a hoje ou ontem no fuso local,
+ * rejeitando datas futuras ou antigas.
+ */
+export function isRecentLocalISODate(isoDate: string): boolean {
+  const today = getLocalISODate();
+  const yesterday = getYesterdayLocalISODate();
+  return isoDate === today || isoDate === yesterday;
+}

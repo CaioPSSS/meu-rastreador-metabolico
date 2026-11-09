@@ -43,17 +43,10 @@ Instruções:
   "notes": "Valores extraídos da porção de 30g"
 }`;
 
-const OCR_MODELS = [
-  'google/gemini-2.5-flash-lite',
-  'google/gemini-2.5-flash',
-  'google/gemini-3.6-flash',
-];
-
 export async function extractNutritionFromImage(base64Image: string): Promise<ExtractedNutritionLabel> {
   const openRouterKey = process.env.OPENROUTER_API_KEY;
-  const geminiKey = process.env.GEMINI_API_KEY;
 
-  if (!openRouterKey && !geminiKey) {
+  if (!openRouterKey) {
     throw new Error('Chave de API de IA (OPENROUTER_API_KEY) não configurada no servidor.');
   }
 
@@ -62,94 +55,51 @@ export async function extractNutritionFromImage(base64Image: string): Promise<Ex
     ? base64Image
     : `data:image/jpeg;base64,${base64Image}`;
 
-  // Tentativa 1: OpenRouter com modelos multimodais econômicos e rápidos
-  if (openRouterKey) {
-    for (const model of OCR_MODELS) {
-      try {
-        const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${openRouterKey}`,
-            'Content-Type': 'application/json',
-            'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
-            'X-Title': 'Metabolic Tracker Nutrition OCR',
-          },
-          body: JSON.stringify({
-            model,
-            messages: [
-              { role: 'system', content: OCR_SYSTEM_PROMPT },
-              {
-                role: 'user',
-                content: [
-                  { type: 'text', text: 'Extraia os dados nutricionais desta tabela:' },
-                  { type: 'image_url', image_url: { url: formattedImageUrl } },
-                ],
-              },
-            ],
-          }),
-        });
+  const models = [
+    process.env.OPENROUTER_OCR_MODEL,
+    'google/gemini-2.5-flash',
+    'google/gemini-2.0-flash-001',
+    'openai/gpt-4o-mini',
+  ].filter((m): m is string => Boolean(m));
 
-        if (response.ok) {
-          const result = await response.json();
-          const content = result.choices?.[0]?.message?.content;
-          if (content) {
-            const parsed = parseOcrJson(content);
-            if (parsed) return parsed;
-          }
-        } else {
-          const errBody = await response.text();
-          console.warn(`[nutritionOcr] OpenRouter modelo ${model} falhou com status ${response.status}:`, errBody);
-        }
-      } catch (err) {
-        console.warn(`[nutritionOcr] OpenRouter modelo ${model} erro de requisição:`, err);
-      }
-    }
-  }
-
-  // Tentativa 2: Direct Gemini API se GEMINI_API_KEY configurada
-  if (geminiKey) {
-    const directGeminiModels = ['gemini-2.5-flash', 'gemini-1.5-flash'];
-    const rawBase64 = base64Image.replace(/^data:image\/[a-z]+;base64,/, '');
-
-    for (const gModel of directGeminiModels) {
-      try {
-        const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${gModel}:generateContent?key=${geminiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [
-                {
-                  parts: [
-                    { text: `${OCR_SYSTEM_PROMPT}\n\nExtraia os dados da tabela nutricional:` },
-                    {
-                      inline_data: {
-                        mime_type: 'image/jpeg',
-                        data: rawBase64,
-                      },
-                    },
-                  ],
-                },
+  for (const model of models) {
+    try {
+      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${openRouterKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
+          'X-Title': 'Metabolic Tracker Nutrition OCR',
+        },
+        body: JSON.stringify({
+          model,
+          messages: [
+            { role: 'system', content: OCR_SYSTEM_PROMPT },
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: 'Extraia os dados nutricionais desta tabela:' },
+                { type: 'image_url', image_url: { url: formattedImageUrl } },
               ],
-            }),
-          },
-        );
+            },
+          ],
+        }),
+      });
 
-        if (response.ok) {
-          const result = await response.json();
-          const text = result.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (text) {
-            const parsed = parseOcrJson(text);
-            if (parsed) return parsed;
-          }
-        } else {
-          const errBody = await response.text();
-          console.warn(`[nutritionOcr] Direct Gemini modelo ${gModel} falhou com status ${response.status}:`, errBody);
+      if (response.ok) {
+        const result = await response.json();
+        const content = result.choices?.[0]?.message?.content;
+        if (content) {
+          const parsed = parseOcrJson(content);
+          if (parsed) return parsed;
         }
-      } catch (err) {
-        console.error(`[nutritionOcr] Direct Gemini modelo ${gModel} erro:`, err);
+      } else {
+        const errBody = await response.text();
+        console.warn(`[nutritionOcr] OpenRouter modelo ${model} falhou com status ${response.status}:`, errBody);
       }
+    } catch (err) {
+      console.warn(`[nutritionOcr] OpenRouter modelo ${model} erro de requisição:`, err);
     }
   }
 

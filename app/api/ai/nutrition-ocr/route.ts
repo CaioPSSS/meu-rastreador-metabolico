@@ -15,12 +15,19 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    if (image.length > 4_500_000) {
+      return NextResponse.json(
+        { error: 'Imagem muito grande. Reduza a resolução ou envie uma foto menor.' },
+        { status: 413 }
+      );
+    }
+
     const extracted = await extractNutritionFromImage(image);
     return NextResponse.json({ success: true, data: extracted });
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.error('[api/ai/nutrition-ocr] Erro:', err);
     return NextResponse.json(
-      { error: err.message || 'Falha ao processar tabela nutricional.' },
+      { error: err instanceof Error ? err.message : 'Falha ao processar tabela nutricional.' },
       { status: 500 }
     );
   }
