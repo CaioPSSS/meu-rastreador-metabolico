@@ -1,7 +1,9 @@
 import { NextResponse } from 'next/server';
+import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
 import { calculateInitialTarget } from '@/lib/metabolicAlgo';
 import { getLocalISODate } from '@/lib/dateUtils';
+import { normalizeAdherenceScaleConfig } from '@/lib/retrospectiveConfig';
 
 export async function GET() {
   const settings = await prisma.userSettings.findUnique({ where: { id: 'singleton' } });
@@ -57,5 +59,31 @@ export async function POST(request: Request) {
   });
 
   return NextResponse.json(settings);
+}
+
+/**
+ * PATCH /api/setup
+ * Atualiza a calibração personalizada da escala qualitativa sem alterar metas ou onboarding.
+ */
+export async function PATCH(request: Request) {
+  try {
+    const body = await request.json();
+    if (!body || typeof body !== 'object' || !body.adherenceScaleConfig) {
+      return NextResponse.json({ error: 'Configuração adherenceScaleConfig obrigatória.' }, { status: 400 });
+    }
+
+    const normalized = normalizeAdherenceScaleConfig(body.adherenceScaleConfig);
+    const updated = await prisma.userSettings.update({
+      where: { id: 'singleton' },
+      data: {
+        adherenceScaleConfig: normalized as unknown as Prisma.InputJsonValue,
+      },
+    });
+
+    return NextResponse.json(updated);
+  } catch (error) {
+    console.error('[api/setup PATCH] Erro ao atualizar calibração da escala:', error);
+    return NextResponse.json({ error: 'Erro ao salvar calibração da escala.' }, { status: 500 });
+  }
 }
                                                                               

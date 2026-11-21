@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { verifyTrainerToken } from '@/lib/auth';
+import { isEstimatedLoggingMode, normalizeLoggingMode } from '@/lib/retrospectiveConfig';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,6 +21,7 @@ export async function GET(request: NextRequest) {
     // Consulta de uma data específica
     if (date) {
       const log = await prisma.dailyLog.findUnique({ where: { date } });
+      const loggingMode = log ? normalizeLoggingMode(log.loggingMode) : 'untracked';
       return NextResponse.json({
         success: true,
         nutrition: {
@@ -33,6 +35,10 @@ export async function GET(request: NextRequest) {
           stressLevel: log?.stressLevel ?? null,
           trainingType: log?.trainingType ?? null,
           caloriesBurned: log?.caloriesBurned ?? null,
+          loggingMode,
+          adherenceTier: log?.adherenceTier ?? null,
+          proteinTier: log?.proteinTier ?? null,
+          isEstimated: log ? isEstimatedLoggingMode(loggingMode) : false,
         },
       });
     }
@@ -48,18 +54,25 @@ export async function GET(request: NextRequest) {
 
       return NextResponse.json({
         success: true,
-        items: logs.map((l) => ({
-          date: l.date,
-          caloriesConsumed: l.caloriesConsumed,
-          proteinConsumed: l.proteinConsumed,
-          currentCalorieTarget: settings?.currentCalorieTarget ?? null,
-          dietGoal: settings?.goal ?? null,
-          weight: l.weight,
-          sleepHours: l.sleepHours,
-          stressLevel: l.stressLevel,
-          trainingType: l.trainingType,
-          caloriesBurned: l.caloriesBurned,
-        })),
+        items: logs.map((l) => {
+          const loggingMode = normalizeLoggingMode(l.loggingMode);
+          return {
+            date: l.date,
+            caloriesConsumed: l.caloriesConsumed,
+            proteinConsumed: l.proteinConsumed,
+            currentCalorieTarget: settings?.currentCalorieTarget ?? null,
+            dietGoal: settings?.goal ?? null,
+            weight: l.weight,
+            sleepHours: l.sleepHours,
+            stressLevel: l.stressLevel,
+            trainingType: l.trainingType,
+            caloriesBurned: l.caloriesBurned,
+            loggingMode,
+            adherenceTier: l.adherenceTier ?? null,
+            proteinTier: l.proteinTier ?? null,
+            isEstimated: isEstimatedLoggingMode(loggingMode),
+          };
+        }),
       });
     }
 

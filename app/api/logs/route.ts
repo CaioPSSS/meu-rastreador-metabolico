@@ -47,30 +47,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Data inválida (formato esperado: YYYY-MM-DD).' }, { status: 400 });
     }
 
-    // Validação server-side de Dia Livre: máximo 1 nos últimos 7 dias corridos
-    if (trainingType === 'Livre') {
-      const targetMs = new Date(`${date}T12:00:00Z`).getTime();
-      const windowStart = new Date(targetMs - 6 * 86_400_000).toISOString().slice(0, 10);
-      const windowEnd = new Date(targetMs + 6 * 86_400_000).toISOString().slice(0, 10);
-      const existingFreeDays = await prisma.dailyLog.count({
-        where: {
-          trainingType: 'Livre',
-          date: {
-            gte: windowStart,
-            lte: windowEnd,
-            not: date,
-          },
-        },
-      });
-
-      if (existingFreeDays >= 1) {
-        return NextResponse.json(
-          { error: 'Limite de 1 Dia Livre na janela de 7 dias atingido.' },
-          { status: 400 }
-        );
-      }
-    }
-
     const parsedWeight = parseOptionalNumber(weight);
     const parsedCaloriesBurned = parseOptionalNumber(caloriesBurned);
     const parsedSleepHours = parseOptionalNumber(sleepHours);

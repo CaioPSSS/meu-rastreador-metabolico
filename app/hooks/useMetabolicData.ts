@@ -2,6 +2,18 @@
 
 import { useEffect, useState } from 'react';
 
+import {
+  AdherenceScaleConfig,
+  AdherenceTier,
+  LoggingMode,
+  ProteinTier,
+  RecallBreakdownItem,
+  normalizeAdherenceScaleConfig,
+  normalizeAdherenceTier,
+  normalizeLoggingMode,
+  normalizeProteinTier,
+} from '@/lib/retrospectiveConfig';
+
 export interface Log {
   date: string;
   weight: number | null;
@@ -14,6 +26,15 @@ export interface Log {
   mood: string | null;
   proteinConsumed: number | null;
   waistCircumference: number | null;
+  loggingMode?: LoggingMode;
+  adherenceTier?: AdherenceTier | null;
+  proteinTier?: ProteinTier | null;
+  retrospectiveCalories?: number | null;
+  retrospectiveProtein?: number | null;
+  retrospectiveCaloriesMin?: number | null;
+  retrospectiveCaloriesMax?: number | null;
+  recallText?: string | null;
+  recallBreakdown?: RecallBreakdownItem[] | null;
 }
 
 export interface Settings {
@@ -24,6 +45,7 @@ export interface Settings {
   weeklyRate: number;
   lastRecalcAt: string | null;   // ISO timestamp do último recálculo
   recalcReason: string | null;   // 'weekly_cycle' | 'ai_decision' | 'initial'
+  adherenceScaleConfig?: AdherenceScaleConfig;
 }
 
 export interface SetupFormState {
@@ -48,13 +70,35 @@ export interface LogFormState {
   waistCircumference: string;
 }
 
+function normalizeLogRecord(raw: Log): Log {
+  return {
+    ...raw,
+    loggingMode: normalizeLoggingMode(raw.loggingMode),
+    adherenceTier: normalizeAdherenceTier(raw.adherenceTier),
+    proteinTier: normalizeProteinTier(raw.proteinTier),
+    retrospectiveCalories: raw.retrospectiveCalories ?? null,
+    retrospectiveProtein: raw.retrospectiveProtein ?? null,
+    retrospectiveCaloriesMin: raw.retrospectiveCaloriesMin ?? null,
+    retrospectiveCaloriesMax: raw.retrospectiveCaloriesMax ?? null,
+    recallText: raw.recallText ?? null,
+    recallBreakdown: Array.isArray(raw.recallBreakdown) ? raw.recallBreakdown : null,
+  };
+}
+
 export function useMetabolicData(
   initialSettings: Settings | null = null,
   initialLogs: Log[] = [],
   initialInsights: string[] = [],
 ) {
-  const [settings, setSettings] = useState<Settings | null>(initialSettings);
-  const [logs, setLogs] = useState<Log[]>(initialLogs);
+  const [settings, setSettings] = useState<Settings | null>(
+    initialSettings
+      ? {
+          ...initialSettings,
+          adherenceScaleConfig: normalizeAdherenceScaleConfig(initialSettings.adherenceScaleConfig),
+        }
+      : null,
+  );
+  const [logs, setLogs] = useState<Log[]>(initialLogs.map(normalizeLogRecord));
   const [insights, setInsights] = useState<string[]>(initialInsights);
   const [loading, setLoading] = useState(initialSettings === null);
   const [error, setError] = useState<string | null>(null);
@@ -74,8 +118,15 @@ export function useMetabolicData(
       const setupData = await resSetup.json();
       const dataLogs = await resLogs.json();
 
-      setSettings(setupData);
-      setLogs(dataLogs.logs || []);
+      setSettings(
+        setupData
+          ? {
+              ...setupData,
+              adherenceScaleConfig: normalizeAdherenceScaleConfig(setupData.adherenceScaleConfig),
+            }
+          : null,
+      );
+      setLogs(Array.isArray(dataLogs.logs) ? dataLogs.logs.map(normalizeLogRecord) : []);
       setInsights(dataLogs.insights || []);
       setError(null);
     } catch (cause) {
@@ -97,7 +148,7 @@ export function useMetabolicData(
   }, [initialSettings]);
 
   async function addLog(logForm: LogFormState) {
-    // Preservar caloriesConsumed e proteinConsumed do log existente (gerido pelo MealTracker)
+    // Preservar caloriesConsumed, proteinConsumed e metadados retrospectivos do log existente
     const existingLog = logs.find((l) => l.date === logForm.date);
 
     const optimisticLog: Log = {
@@ -112,6 +163,15 @@ export function useMetabolicData(
       mood: logForm.mood || null,
       proteinConsumed: existingLog?.proteinConsumed ?? null,
       waistCircumference: logForm.waistCircumference ? Number(logForm.waistCircumference) : null,
+      loggingMode: existingLog?.loggingMode ?? 'tracked',
+      adherenceTier: existingLog?.adherenceTier ?? null,
+      proteinTier: existingLog?.proteinTier ?? null,
+      retrospectiveCalories: existingLog?.retrospectiveCalories ?? null,
+      retrospectiveProtein: existingLog?.retrospectiveProtein ?? null,
+      retrospectiveCaloriesMin: existingLog?.retrospectiveCaloriesMin ?? null,
+      retrospectiveCaloriesMax: existingLog?.retrospectiveCaloriesMax ?? null,
+      recallText: existingLog?.recallText ?? null,
+      recallBreakdown: existingLog?.recallBreakdown ?? null,
     };
 
     const backupLogs = logs;

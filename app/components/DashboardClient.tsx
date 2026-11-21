@@ -1,6 +1,6 @@
 'use client';
 
-import { FormEvent, useEffect, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { Bell, Flame, Zap, LogOut } from 'lucide-react';
 import OnboardingForm from './OnboardingForm';
 import DailyEntryForm from './DailyEntryForm';
@@ -9,10 +9,19 @@ import RecentHistoryTable from './RecentHistoryTable';
 import MealTracker, { MealTotals } from './meals/MealTracker';
 import ModalPortal from './ModalPortal';
 import AiReportViewer from './AiReportViewer';
+import CatchUpBanner from './retrospective/CatchUpBanner';
+import RetrospectiveLogModal from './retrospective/RetrospectiveLogModal';
+import BatchRetrospectiveModal from './retrospective/BatchRetrospectiveModal';
 import { useMetabolicData, Log, Settings, LogFormState, SetupFormState } from '@/app/hooks/useMetabolicData';
-import { getLocalISODate } from '@/lib/dateUtils';
+import { getDaysAgoLocalISODate, getLocalISODate } from '@/lib/dateUtils';
 import { average, calcStreak, clamp, CALORIE_COMPLIANCE_MARGIN } from '@/lib/chartUtils';
 import { EXERCISE_EATBACK_FACTOR } from '@/lib/metabolicAlgo';
+import {
+  LOGGING_MODE_META,
+  isEstimatedLoggingMode,
+  normalizeAdherenceScaleConfig,
+  normalizeLoggingMode,
+} from '@/lib/retrospectiveConfig';
 
 interface DashboardClientProps {
   initialSettings: Settings | null;
@@ -100,13 +109,18 @@ function CalorieProgressBar({
   target,
   caloriesBurned,
   date,
+  loggingMode,
 }: {
   consumed: number | null;
   target: number;
   caloriesBurned?: number | null;
   date: string;
+  loggingMode?: string | null;
 }) {
   if (consumed === null) return null;
+
+  const mode = normalizeLoggingMode(loggingMode);
+  const isEstimated = isEstimatedLoggingMode(mode);
 
   const exerciseBonus = Math.round((caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR);
   const adjustedTarget = target + exerciseBonus;
@@ -137,10 +151,17 @@ function CalorieProgressBar({
 
   return (
     <div className="px-1 animate-fade-in-up" style={{ animationDelay: '0.1s' }}>
-      <div className="flex items-center justify-between mb-1.5 text-xs text-slate-400">
-        <span className="uppercase tracking-wider">Calorias {dayLabel}</span>
+      <div className="flex items-center justify-between mb-1.5 text-xs text-slate-400 gap-2 flex-wrap">
+        <span className="uppercase tracking-wider flex items-center gap-1.5">
+          Calorias {dayLabel}
+          {isEstimated && (
+            <span className="text-[10px] normal-case px-1.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 font-semibold">
+              {LOGGING_MODE_META[mode].shortLabel}
+            </span>
+          )}
+        </span>
         <span className={`font-semibold ${textColor}`}>
-          {consumed.toLocaleString('pt-BR')} / {adjustedTarget.toLocaleString('pt-BR')} kcal
+          {isEstimated ? '~' : ''}{consumed.toLocaleString('pt-BR')} / {adjustedTarget.toLocaleString('pt-BR')} kcal
           {exerciseBonus > 0 && (
             <span className="text-orange-400 font-normal ml-1.5 text-[11px]">
               (+{exerciseBonus} exercício)
@@ -151,7 +172,7 @@ function CalorieProgressBar({
       </div>
       <div className="h-2 w-full bg-slate-800 rounded-full overflow-hidden">
         <div
-          className={`h-full rounded-full transition-all duration-700 ease-out ${barColor}`}
+          className={`h-full rounded-full transition-all duration-700 ease-out ${barColor} ${isEstimated ? 'opacity-80' : ''}`}
           style={{ width: `${Math.min(pct, 100)}%` }}
         />
       </div>
@@ -189,9 +210,10 @@ function RecalcBadge({ daysToRecalc }: { daysToRecalc: number | null }) {
 
 // ── Macro do Dia Mais Recente ────────────────────────────────────────────────
 function TodayMacroBar({ log }: { log: Log }) {
+  const isEstimated = isEstimatedLoggingMode(log.loggingMode);
   const items = [
-    log.caloriesConsumed !== null && { label: 'Kcal', value: `${log.caloriesConsumed}`, color: 'text-emerald-400' },
-    log.proteinConsumed !== null && { label: 'Proteína', value: `${log.proteinConsumed}g`, color: 'text-blue-400' },
+    log.caloriesConsumed !== null && { label: 'Kcal', value: `${isEstimated ? '~' : ''}${log.caloriesConsumed}`, color: isEstimated ? 'text-amber-300' : 'text-emerald-400' },
+    log.proteinConsumed !== null && { label: 'Proteína', value: `${isEstimated ? '~' : ''}${log.proteinConsumed}g`, color: 'text-blue-400' },
     log.sleepHours !== null && { label: 'Sono', value: `${log.sleepHours}h`, color: 'text-violet-400' },
     log.waterIntake !== null && { label: 'Água', value: `${log.waterIntake}ml`, color: 'text-cyan-400' },
     log.weight !== null && { label: 'Peso', value: `${log.weight}kg`, color: 'text-sky-300' },
@@ -250,6 +272,11 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
   const [showModal, setShowModal] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
+  // Estados do Sistema Retrospectivo & Retomada (Catch-up)
+  const [retrospectiveDate, setRetrospectiveDate] = useState<string | null>(null);
+  const [showBatchModal, setShowBatchModal] = useState(false);
+  const [catchUpDismissed, setCatchUpDismissed] = useState(false);
+
   const handleLogFormChange = (nextForm: LogFormState) => {
     if (nextForm.date !== logForm.date) {
       setIsEditing(false);
@@ -289,6 +316,37 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
   const streak = calcStreak(logs);
   const daysToRecalc = settings ? calcDaysToRecalc(settings.lastRecalcAt) : null;
 
+  // Baseline de proteína a partir dos dias exatos (para estimativas retrospectivas)
+  const baselineProteinG = useMemo(() => {
+    const exactProteins = logs
+      .filter((l) => normalizeLoggingMode(l.loggingMode) === 'tracked' && l.proteinConsumed !== null && l.proteinConsumed > 0)
+      .slice(0, 14)
+      .map((l) => l.proteinConsumed as number);
+    return exactProteins.length > 0 ? Math.round(average(exactProteins)) : null;
+  }, [logs]);
+
+  // Detecta dias recentes (de ontem até 14 dias atrás) sem registro nutricional,
+  // respeitando a data do primeiro log histórico para não acusar dias antes de começar o app.
+  const missingRecentDates = useMemo(() => {
+    if (logs.length === 0) return [];
+    const oldestLogDate = logs.reduce(
+      (min, l) => (l.date < min ? l.date : min),
+      logs[0].date,
+    );
+    const logsByDate = new Map(logs.map((l) => [l.date, l]));
+    const missing: string[] = [];
+
+    for (let daysAgo = 1; daysAgo <= 14; daysAgo++) {
+      const iso = getDaysAgoLocalISODate(daysAgo);
+      if (iso < oldestLogDate) break;
+      const entry = logsByDate.get(iso);
+      if (!entry || entry.caloriesConsumed === null) {
+        missing.push(iso);
+      }
+    }
+    return missing;
+  }, [logs]);
+
   // Procura o log mais recente que tenha calorias registradas.
   const latestLogWithNutrition = logs.find((l) => l.caloriesConsumed !== null && l.caloriesConsumed > 0) ?? logs[0] ?? null;
   const latestLog = logs[0] ?? null;
@@ -297,7 +355,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
 
   // Busca caloriesBurned do dia selecionado para o MealTracker
   const selectedMealDate = logForm.date || getLocalISODate();
-  const selectedDayLog = logs.find((l) => l.date === selectedMealDate);
+  const selectedDayLog = logs.find((l) => l.date === selectedMealDate) ?? null;
   const selectedDayCaloriesBurned = selectedDayLog?.caloriesBurned ?? null;
 
   const todayIso = getLocalISODate();
@@ -356,7 +414,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
       date: log.date,
       weight: log.weight?.toString() || '',
       caloriesBurned: log.caloriesBurned?.toString() || '',
-      trainingType: log.trainingType,
+      trainingType: log.trainingType === 'Livre' ? 'Descanso' : log.trainingType,
       sleepHours: log.sleepHours?.toString() || '',
       waterIntake: log.waterIntake?.toString() || '',
       stressLevel: log.stressLevel?.toString() || '3',
@@ -370,19 +428,6 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
   const handleLogSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setClientMessage({ type: '', text: '' });
-
-    if (logForm.trainingType === 'Livre' && logForm.date) {
-      const targetMs = new Date(`${logForm.date}T12:00:00Z`).getTime();
-      const freeDaysCount = logs.filter((l) => {
-        if (l.trainingType !== 'Livre' || l.date === logForm.date) return false;
-        const logMs = new Date(`${l.date}T12:00:00Z`).getTime();
-        return Math.abs(targetMs - logMs) / 86_400_000 <= 6;
-      }).length;
-      if (freeDaysCount >= 1) {
-        setClientMessage({ type: 'error', text: 'Atenção: Você já utilizou um Dia Livre nos últimos 7 dias. Foque na constância!' });
-        return;
-      }
-    }
 
     try {
       await addLog(logForm);
@@ -432,6 +477,15 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
   if (!settings) {
     return <OnboardingForm setupForm={setupForm} setSetupForm={setSetupForm} onSubmit={handleSetupSubmit} />;
   }
+
+  const normalizedScaleConfig = normalizeAdherenceScaleConfig(settings.adherenceScaleConfig);
+  const retrospectiveDayLog = retrospectiveDate
+    ? logs.find((l) => l.date === retrospectiveDate) ?? null
+    : null;
+  const retrospectiveTrackedTotals =
+    retrospectiveDate === selectedMealDate && mealTotals && mealTotals.calories > 0
+      ? { calories: mealTotals.calories, protein: mealTotals.protein }
+      : null;
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
@@ -501,11 +555,21 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
               target={settings.currentCalorieTarget}
               caloriesBurned={latestLogWithNutrition.caloriesBurned}
               date={activeCaloriesDate}
+              loggingMode={latestLogWithNutrition.loggingMode}
             />
             <TodayMacroBar log={latestLogWithNutrition} />
           </div>
         )}
       </header>
+
+      {/* ── Banner de Retomada (Catch-up) para dias recentes sem registro ───── */}
+      {!catchUpDismissed && missingRecentDates.length > 0 && (
+        <CatchUpBanner
+          missingDates={missingRecentDates}
+          onOpenBatch={() => setShowBatchModal(true)}
+          onDismiss={() => setCatchUpDismissed(true)}
+        />
+      )}
 
       {/* ── Modal de Relatório ──────────────────────────────────────────────── */}
       <ModalPortal isOpen={showModal && unreadReport !== null}>
@@ -532,6 +596,41 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
         </div>
       </ModalPortal>
 
+      {/* ── Modais de Registro Retrospectivo ────────────────────────────────── */}
+      {retrospectiveDate && (
+        <RetrospectiveLogModal
+          key={retrospectiveDate}
+          isOpen={true}
+          onClose={() => setRetrospectiveDate(null)}
+          date={retrospectiveDate}
+          existingLog={retrospectiveDayLog}
+          trackedTotals={retrospectiveTrackedTotals}
+          calorieTarget={settings.currentCalorieTarget}
+          baselineProteinG={baselineProteinG}
+          userWeightKg={latestLog?.weight ?? null}
+          scaleConfig={normalizedScaleConfig}
+          onSaved={refresh}
+        />
+      )}
+
+      {showBatchModal && (
+        <BatchRetrospectiveModal
+          isOpen={true}
+          onClose={() => setShowBatchModal(false)}
+          missingDates={missingRecentDates}
+          logs={logs}
+          calorieTarget={settings.currentCalorieTarget}
+          baselineProteinG={baselineProteinG}
+          userWeightKg={latestLog?.weight ?? null}
+          scaleConfig={normalizedScaleConfig}
+          onSaved={refresh}
+          onOpenDetailedForDate={(date) => {
+            handleDateChange(date);
+            setRetrospectiveDate(date);
+          }}
+        />
+      )}
+
       {/* ── Insights Automáticos ────────────────────────────────────────────── */}
       {insights.length > 0 && (
         <section className="glass-card p-5">
@@ -555,11 +654,13 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
 
       {/* ── Seção de Refeições & Alimentos ─────────────────────────────────── */}
       <MealTracker
-        selectedDate={logForm.date || getLocalISODate()}
+        selectedDate={selectedMealDate}
         onDateChange={handleDateChange}
         calorieTarget={settings.currentCalorieTarget}
         userWeight={latestLog?.weight ?? null}
         caloriesBurned={selectedDayCaloriesBurned}
+        dayLog={selectedDayLog}
+        onOpenRetrospective={() => setRetrospectiveDate(selectedMealDate)}
         onMealsUpdated={refresh}
         onTotalsChange={setMealTotals}
       />
@@ -582,7 +683,14 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
       </div>
 
       {/* ── Tabela de Histórico ─────────────────────────────────────────────── */}
-      <RecentHistoryTable logs={logs} onEditLog={handleEditLog} />
+      <RecentHistoryTable
+        logs={logs}
+        onEditLog={handleEditLog}
+        onOpenRetrospective={(date) => {
+          handleDateChange(date);
+          setRetrospectiveDate(date);
+        }}
+      />
     </main>
   );
 }

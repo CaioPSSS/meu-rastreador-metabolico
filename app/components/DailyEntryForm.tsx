@@ -4,6 +4,12 @@ import { FormEvent, useState } from 'react';
 import { ChevronDown, CheckCircle2, Circle, Flame } from 'lucide-react';
 import { LogFormState, Log } from '@/app/hooks/useMetabolicData';
 import { MealTotals } from './meals/MealTracker';
+import {
+  LOGGING_MODE_META,
+  isEstimatedLoggingMode,
+  isHeavyOffDietTier,
+  normalizeLoggingMode,
+} from '@/lib/retrospectiveConfig';
 
 interface DailyEntryFormProps {
   logForm: LogFormState;
@@ -22,7 +28,6 @@ const TRAINING_OPTIONS = [
   { value: 'Musculação', label: '🏋️ Força',      color: 'blue'  },
   { value: 'Corrida',    label: '🏃 Cardio',     color: 'amber' },
   { value: 'Híbrido',    label: '⚡ Híbrido',    color: 'indigo' },
-  { value: 'Livre',      label: '🎉 Livre',      color: 'purple' },
 ] as const;
 
 const PILL_COLORS: Record<string, string> = {
@@ -99,15 +104,26 @@ export default function DailyEntryForm({
   const filledCount = primaryFields.filter(Boolean).length;
   const totalPrimary = primaryFields.length;
 
-  // Aviso de Dia Livre em tempo real (janela de 7 dias corridos em torno da data selecionada)
-  const freeDaysThisWeek = (() => {
-    if (logForm.trainingType !== 'Livre' || !logForm.date) return 0;
+  const selectedDayLog = logs.find((l) => l.date === logForm.date);
+  const selectedDayMode = normalizeLoggingMode(selectedDayLog?.loggingMode);
+  const isDayEstimated = Boolean(selectedDayLog && isEstimatedLoggingMode(selectedDayMode));
+
+  const displayCalories = isDayEstimated
+    ? (selectedDayLog?.caloriesConsumed ?? mealTotals?.calories ?? 0)
+    : (mealTotals?.calories ?? selectedDayLog?.caloriesConsumed ?? 0);
+  const displayProtein = isDayEstimated
+    ? (selectedDayLog?.proteinConsumed ?? mealTotals?.protein ?? 0)
+    : (mealTotals?.protein ?? selectedDayLog?.proteinConsumed ?? 0);
+
+  // Indicador informativo (não bloqueante) de dias de fuga mais intensa nos últimos 7 dias
+  const heavyOffDietDays7d = (() => {
+    if (!logForm.date) return 0;
     const targetMs = new Date(`${logForm.date}T12:00:00Z`).getTime();
     return logs.filter((l) => {
-      if (l.trainingType !== 'Livre' || l.date === logForm.date) return false;
+      if (!isHeavyOffDietTier(l.adherenceTier)) return false;
       const logMs = new Date(`${l.date}T12:00:00Z`).getTime();
-      const diffDays = Math.abs(targetMs - logMs) / 86_400_000;
-      return diffDays <= 6;
+      const diffDays = (targetMs - logMs) / 86_400_000;
+      return diffDays >= 0 && diffDays <= 6;
     }).length;
   })();
 
@@ -192,13 +208,17 @@ export default function DailyEntryForm({
             </div>
           </div>
 
-          {/* ── Resumo Nutricional das Refeições do Dia (Automático via MealTracker) ── */}
+          {/* ── Resumo Nutricional do Dia (Refeições Pesadas ou Retrospectivo) ── */}
           <div className="bg-slate-950/60 border border-slate-800 rounded-xl p-3.5 space-y-2">
             <div className="flex items-center justify-between">
               <span className="text-xs uppercase text-slate-400 font-semibold tracking-wider flex items-center gap-1.5">
-                <Flame className="h-3.5 w-3.5 text-emerald-400" /> Nutrição do Dia (via Refeições)
+                <Flame className="h-3.5 w-3.5 text-emerald-400" /> Nutrição do Dia
               </span>
-              {mealTotals && mealTotals.calories > 0 ? (
+              {isDayEstimated ? (
+                <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 font-medium">
+                  {LOGGING_MODE_META[selectedDayMode].label}
+                </span>
+              ) : displayCalories > 0 ? (
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-400 font-medium">
                   Sincronizado
                 </span>
@@ -210,14 +230,14 @@ export default function DailyEntryForm({
             <div className="grid grid-cols-4 gap-2 pt-1 text-center">
               <div className="bg-slate-900/80 rounded-lg p-2 border border-slate-800/80">
                 <span className="text-[10px] uppercase text-slate-500 block">Kcal</span>
-                <span className="text-sm font-bold text-emerald-400">
-                  {mealTotals?.calories ?? 0}
+                <span className={`text-sm font-bold ${isDayEstimated ? 'text-amber-300' : 'text-emerald-400'}`}>
+                  {isDayEstimated ? `~${displayCalories}` : displayCalories}
                 </span>
               </div>
               <div className="bg-slate-900/80 rounded-lg p-2 border border-slate-800/80">
                 <span className="text-[10px] uppercase text-slate-500 block">Proteína</span>
                 <span className="text-sm font-bold text-blue-400">
-                  {mealTotals?.protein ?? 0}g
+                  {isDayEstimated ? `~${displayProtein}g` : `${displayProtein}g`}
                 </span>
               </div>
               <div className="bg-slate-900/80 rounded-lg p-2 border border-slate-800/80">
@@ -235,13 +255,15 @@ export default function DailyEntryForm({
             </div>
 
             <p className="text-[11px] text-slate-500 pt-0.5">
-              Calculado automaticamente a partir das refeições cadastradas.
+              {isDayEstimated
+                ? 'Valor estimado via Registro Retrospectivo (ponderado no motor adaptativo).'
+                : 'Calculado automaticamente a partir das refeições cadastradas.'}
             </p>
           </div>
 
-          {/* Tipo de treino como pill buttons */}
+          {/* Tipo de treino como pill buttons (desacoplado da alimentação) */}
           <div>
-            <label className={LABEL_CLASS}>Natureza do Dia</label>
+            <label className={LABEL_CLASS}>Treino do Dia</label>
             <div className="flex flex-wrap gap-2">
               {TRAINING_OPTIONS.map((opt) => {
                 const isActive = logForm.trainingType === opt.value;
@@ -261,16 +283,10 @@ export default function DailyEntryForm({
               })}
             </div>
 
-            {/* Aviso de Dia Livre em tempo real */}
-            {logForm.trainingType === 'Livre' && (
-              <div className={`mt-2 text-xs px-3 py-1.5 rounded-lg border ${
-                freeDaysThisWeek >= 1
-                  ? 'bg-rose-500/10 border-rose-500/25 text-rose-300'
-                  : 'bg-purple-500/10 border-purple-500/25 text-purple-300'
-              }`}>
-                {freeDaysThisWeek >= 1
-                  ? `⚠️ Dia Livre já usado esta semana (${freeDaysThisWeek}/1). Submissão bloqueada.`
-                  : '🎉 Dia Livre disponível — 0/1 usados esta semana.'}
+            {/* Aviso informativo (não bloqueante) de fugas na semana */}
+            {heavyOffDietDays7d >= 2 && (
+              <div className="mt-2 text-xs px-3 py-1.5 rounded-lg border bg-amber-500/10 border-amber-500/25 text-amber-200">
+                ℹ️ {heavyOffDietDays7d} dias de fuga mais intensa registrados nos últimos 7 dias (indicador informativo — registro liberado).
               </div>
             )}
           </div>

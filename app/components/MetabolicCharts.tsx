@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import {
-  LineChart, Line, ComposedChart, Area, Bar, XAxis, YAxis,
+  LineChart, Line, ComposedChart, Area, Bar, Cell, XAxis, YAxis,
   CartesianGrid, Tooltip, Legend, ResponsiveContainer,
   PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar, RadarChart, ReferenceLine
 } from 'recharts';
@@ -13,16 +13,30 @@ import {
   average, calcEWMASlopeForChart, calculateEMAForChart, clampScore,
   formatDateShort, ENERGY_PER_KG_MIXED, PROTEIN_MIN_PER_KG, SLEEP_TARGET_H, WATER_TARGET_ML
 } from '@/lib/chartUtils';
+import {
+  LOGGING_MODE_META,
+  getAdherenceTierMeta,
+  isEstimatedLoggingMode,
+  normalizeLoggingMode,
+} from '@/lib/retrospectiveConfig';
 
 interface MetabolicChartsProps {
   logs: Log[];
   settings: Settings;
 }
 
+interface ChartPointMeta {
+  isEstimated?: boolean;
+  sourceLabel?: string;
+  adherenceLabel?: string | null;
+  estimatedRange?: string | null;
+}
+
 interface TooltipPayloadEntry {
   name?: string;
   value?: number | string;
   color?: string;
+  payload?: ChartPointMeta;
 }
 
 interface CustomTooltipProps {
@@ -33,16 +47,38 @@ interface CustomTooltipProps {
 
 function CustomTooltip({ active, payload, label }: CustomTooltipProps) {
   if (active && payload && payload.length) {
+    const meta = payload[0]?.payload;
     return (
-      <div className="bg-slate-900/90 border border-slate-700 p-3 rounded-xl shadow-xl backdrop-blur-md">
-        <p className="text-slate-300 font-semibold mb-2 text-sm">{label}</p>
+      <div className="bg-slate-900/95 border border-slate-700 p-3 rounded-xl shadow-xl backdrop-blur-md space-y-1.5">
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-slate-300 font-semibold text-sm">{label}</p>
+          {meta?.isEstimated && meta.sourceLabel && (
+            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-amber-500/20 border border-amber-400/40 text-amber-200 font-semibold">
+              {meta.sourceLabel}
+            </span>
+          )}
+        </div>
         {payload.map((entry, index) => (
           <div key={index} className="flex items-center gap-2 text-sm">
             <div className="w-2 h-2 rounded-full" style={{ backgroundColor: entry.color }} />
             <span className="text-slate-400">{entry.name}:</span>
-            <span className="font-medium text-white">{entry.value}</span>
+            <span className="font-medium text-white">
+              {meta?.isEstimated && (entry.name === 'Kcal Consumida' || entry.name === 'Proteína (g)' || entry.name === 'Déficit Diário')
+                ? `~${entry.value}`
+                : entry.value}
+            </span>
           </div>
         ))}
+        {meta?.adherenceLabel && (
+          <p className="text-[11px] text-amber-200/90 pt-1 border-t border-slate-800">
+            Aderência: {meta.adherenceLabel}
+          </p>
+        )}
+        {meta?.estimatedRange && (
+          <p className="text-[11px] text-slate-400">
+            Faixa estimada: {meta.estimatedRange}
+          </p>
+        )}
       </div>
     );
   }
@@ -108,10 +144,17 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
       date: string;
       'Déficit Diário': number;
       'Acúmulo Termodinâmico': number;
+      isEstimated: boolean;
+      sourceLabel: string;
+      adherenceLabel: string | null;
+      estimatedRange: string | null;
     }>;
     totalDeficit: number;
   }>(
     (acc, log) => {
+      const mode = normalizeLoggingMode(log.loggingMode);
+      const isEstimated = isEstimatedLoggingMode(mode);
+      const adherenceMeta = getAdherenceTierMeta(log.adherenceTier);
       const exerciseBonus = Math.round((log.caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR);
       const adjustedDayTarget = settings.currentCalorieTarget + exerciseBonus;
       const deficit = log.caloriesConsumed !== null ? adjustedDayTarget - log.caloriesConsumed : 0;
@@ -120,6 +163,13 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
         date: formatDateShort(log.date),
         'Déficit Diário': deficit,
         'Acúmulo Termodinâmico': parseFloat(nextTotal.toFixed(0)),
+        isEstimated,
+        sourceLabel: LOGGING_MODE_META[mode].label,
+        adherenceLabel: adherenceMeta ? `${adherenceMeta.emoji} ${adherenceMeta.label}` : null,
+        estimatedRange:
+          log.retrospectiveCaloriesMin != null && log.retrospectiveCaloriesMax != null
+            ? `${log.retrospectiveCaloriesMin}–${log.retrospectiveCaloriesMax} kcal`
+            : null,
       });
       acc.totalDeficit = nextTotal;
       return acc;
@@ -167,11 +217,23 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
   const latestWeight = lastLogWithWeight?.value ?? 70;
   const targetProtein = Math.round(latestWeight * PROTEIN_MIN_PER_KG);
 
-  const macrosData = recentLogs.map((log) => ({
-    date: formatDateShort(log.date),
-    'Kcal Consumida': log.caloriesConsumed ?? 0,
-    'Proteína (g)': log.proteinConsumed ?? 0,
-  }));
+  const macrosData = recentLogs.map((log) => {
+    const mode = normalizeLoggingMode(log.loggingMode);
+    const isEstimated = isEstimatedLoggingMode(mode);
+    const adherenceMeta = getAdherenceTierMeta(log.adherenceTier);
+    return {
+      date: formatDateShort(log.date),
+      'Kcal Consumida': log.caloriesConsumed ?? 0,
+      'Proteína (g)': log.proteinConsumed ?? 0,
+      isEstimated,
+      sourceLabel: LOGGING_MODE_META[mode].label,
+      adherenceLabel: adherenceMeta ? `${adherenceMeta.emoji} ${adherenceMeta.label}` : null,
+      estimatedRange:
+        log.retrospectiveCaloriesMin != null && log.retrospectiveCaloriesMax != null
+          ? `${log.retrospectiveCaloriesMin}–${log.retrospectiveCaloriesMax} kcal`
+          : null,
+    };
+  });
 
   // ── 5. Tendência de Cintura ────────────────────────────────────────────────
   const waistValues = orderedLogs.map((l) => (typeof l.waistCircumference === 'number' ? l.waistCircumference : null));
@@ -324,7 +386,13 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
       {/* ── Gráficos 2 e 3: Balanço Energético e Macros ─────────────────────── */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <div className="glass-card p-5 pt-6 pb-2">
-          <h4 className="text-xs font-bold text-slate-500 mb-6 tracking-widest uppercase ml-2">Balanço Energético Acumulado</h4>
+          <div className="flex items-center justify-between mb-6 px-2 gap-2 flex-wrap">
+            <h4 className="text-xs font-bold text-slate-500 tracking-widest uppercase">Balanço Energético Acumulado</h4>
+            <span className="text-[10px] text-amber-300/80 flex items-center gap-1">
+              <span className="inline-block w-2 h-2 rounded-sm bg-amber-500/70 border border-amber-400" />
+              Barras âmbar = dia estimado
+            </span>
+          </div>
           <ResponsiveContainer width="100%" height={300}>
             <ComposedChart data={deficitData} margin={{ top: 5, right: 20, left: 0, bottom: 5 }}>
               <defs>
@@ -338,14 +406,30 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
               <YAxis stroke="#64748b" tick={{ fontSize: 12 }} axisLine={false} tickLine={false} dx={-10} />
               <Tooltip content={<CustomTooltip />} />
               <Legend wrapperStyle={{ paddingTop: '20px' }} iconType="circle" />
-              <Bar dataKey="Déficit Diário" barSize={16} fill="#64748b" radius={[4, 4, 0, 0]} opacity={0.5} />
+              <Bar dataKey="Déficit Diário" barSize={16} fill="#64748b" radius={[4, 4, 0, 0]} opacity={0.6}>
+                {deficitData.map((entry, idx) => (
+                  <Cell
+                    key={`deficit-${idx}`}
+                    fill={entry.isEstimated ? '#f59e0b' : '#64748b'}
+                    fillOpacity={entry.isEstimated ? 0.55 : 0.5}
+                    stroke={entry.isEstimated ? '#fbbf24' : 'none'}
+                    strokeDasharray={entry.isEstimated ? '3 2' : undefined}
+                  />
+                ))}
+              </Bar>
               <Area type="monotone" dataKey="Acúmulo Termodinâmico" fill="url(#thermoGrad)" stroke="#22c55e" strokeWidth={2.5} />
             </ComposedChart>
           </ResponsiveContainer>
         </div>
 
         <div className="glass-card p-5 pt-6 pb-2">
-          <h4 className="text-xs font-bold text-slate-500 mb-6 tracking-widest uppercase ml-2">Macronutrientes Primários (Kcal vs Prot)</h4>
+          <div className="flex items-center justify-between mb-6 px-2 gap-2 flex-wrap">
+            <h4 className="text-xs font-bold text-slate-500 tracking-widest uppercase">Macronutrientes Primários (Kcal vs Prot)</h4>
+            <span className="text-[10px] text-amber-300/80 flex items-center gap-1">
+              <span className="inline-block w-2 h-2 rounded-sm bg-amber-500/70 border border-amber-400" />
+              Barras âmbar = dia estimado
+            </span>
+          </div>
           <ResponsiveContainer width="100%" height={300}>
             <ComposedChart data={macrosData} margin={{ top: 5, right: 20, left: 0, bottom: 5 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="var(--border-subtle)" vertical={false} />
@@ -356,7 +440,17 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
               <Legend wrapperStyle={{ paddingTop: '20px' }} iconType="circle" />
               <ReferenceLine y={settings.currentCalorieTarget} yAxisId="left" stroke="#22c55e" strokeDasharray="3 3" opacity={0.5} label={{ value: 'Meta Kcal', fill: '#22c55e', fontSize: 10, position: 'insideTopLeft' }} />
               <ReferenceLine y={targetProtein} yAxisId="right" stroke="#60a5fa" strokeDasharray="3 3" opacity={0.5} label={{ value: `Meta Prot (${targetProtein}g)`, fill: '#60a5fa', fontSize: 10, position: 'insideTopRight' }} />
-              <Bar yAxisId="left" dataKey="Kcal Consumida" barSize={16} fill="#475569" radius={[4, 4, 0, 0]} />
+              <Bar yAxisId="left" dataKey="Kcal Consumida" barSize={16} fill="#475569" radius={[4, 4, 0, 0]}>
+                {macrosData.map((entry, idx) => (
+                  <Cell
+                    key={`kcal-${idx}`}
+                    fill={entry.isEstimated ? '#f59e0b' : '#475569'}
+                    fillOpacity={entry.isEstimated ? 0.55 : 0.9}
+                    stroke={entry.isEstimated ? '#fbbf24' : 'none'}
+                    strokeDasharray={entry.isEstimated ? '3 2' : undefined}
+                  />
+                ))}
+              </Bar>
               <Line yAxisId="right" type="monotone" dataKey="Proteína (g)" stroke="#60a5fa" strokeWidth={2.5} dot={{ r: 4, fill: '#0f172a' }} connectNulls />
             </ComposedChart>
           </ResponsiveContainer>

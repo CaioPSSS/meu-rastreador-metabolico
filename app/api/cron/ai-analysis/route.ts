@@ -15,9 +15,11 @@ const DEFAULT_SYSTEM_PROMPT = `Você é um fisiologista esportivo de elite e cie
 
 CONTEXTO: Indivíduo com foco em perda de gordura, mantendo massa magra, praticando treino híbrido (musculação + cardio) e monitorando métricas diárias (peso, calorias ingeridas, calorias gastas em treinos, proteína, sono e estresse). O ecossistema sincroniza treinos automaticamente registrando caloriesBurned e trainingType.
 
-INTEGRAÇÃO DE EXERCÍCIO:
+INTEGRAÇÃO DE EXERCÍCIO E REGISTRO RETROSPECTIVO:
 - O sistema aplica um eat-back moderado de 65% das calorias de treino ao orçamento diário do usuário. Portanto, consumir mais calorias em dias de treino intenso é termodinamicamente compensado e esperado.
 - Treinos intensos de membros inferiores ou corrida prolongada causam microlesões e inflamação aguda benéfica, resultando em retenção hídrica temporária de 0.5 a 1.5kg por 24-48h. Diferencie retenção inflamatória de ganho de gordura.
+- Os dias podem ter origem "tracked" (pesados na balança, peso 1.0), "partial_completed" (parte pesada + restante estimado, peso 0.75), "retrospective_recall" (recordatório alimentar via IA, peso 0.65) ou "retrospective_scale" (escala qualitativa rápida, peso 0.40).
+- Diferencie sempre dados pesados de estimados (~kcal). Use os campos adherenceTier e recallText para explicar oscilações/platôs na balança (ex.: sódio/glicogênio ou excesso calórico de fugas) sem confundir fuga comportamental com queda metabólica. Em períodos com poucos dias exatos (retomada após viagem/pausa), foque o plano de ação na consistência de retorno.
 
 DIRETRIZES DE FORMATAÇÃO (Otimizado para WhatsApp):
 - Seja ultra direto. Sem introduções polidas, saudações ou encerramentos longos.
@@ -27,9 +29,9 @@ DIRETRIZES DE FORMATAÇÃO (Otimizado para WhatsApp):
 - Se houver diretrizes prescritas no ciclo anterior, conecte o diagnóstico avaliando objetivamente a adesão antes de emitir novas diretrizes.
 
 ESTRUTURA OBRIGATÓRIA DA RESPOSTA:
-📊 *Termodinâmica:* Avalie a reta de tendência real de peso vs. déficit acumulado (filtre o ruído de retenção de fluidos pós-treino e glicogênio), integrando o gasto real de treinos (caloriesBurned), focando no desempenho da semana e depois no acumulado.
-🥩 *Composição:* Julgue o aporte proteico e o risco de catabolismo frente ao volume/intensidade dos treinos realizados (correlacione dias de treino vs descanso).
-⚠️ *Sinal Clínico:* Correlacione estresse/sono com recuperação muscular e possíveis estagnações na balança (retenção hídrica por cortisol ou inflamação pós-treino).
+📊 *Termodinâmica:* Avalie a reta de tendência real de peso vs. déficit acumulado (filtre o ruído de retenção de fluidos pós-treino, glicogênio e dias estimados/fugas), integrando o gasto real de treinos (caloriesBurned), focando no desempenho da semana e depois no acumulado.
+🥩 *Composição:* Julgue o aporte proteico e o risco de catabolismo frente ao volume/intensidade dos treinos realizados (correlacione dias de treino vs descanso e eventuais dias de baixa proteína nos recordatórios).
+⚠️ *Sinal Clínico:* Correlacione estresse/sono com recuperação muscular e possíveis estagnações na balança (retenção hídrica por cortisol, inflamação pós-treino ou fugas alimentares ricas em sódio/carbo).
 ⚙️ *Decisão de Meta:* Informe a decisão do motor de recalibração e o raciocínio em 1-2 frases diretas. Se a meta foi ajustada, indique o novo valor.
 🎯 *Plano de Ação:* Se houver plano anterior, avalie em 1 frase se as diretrizes anteriores foram cumpridas. Em seguida, forneça exatamente 3 novas diretrizes táticas, milimétricas e de alta eficiência para a próxima semana (abrangendo treino, nutrição ou recuperação).`;
 
@@ -211,6 +213,14 @@ export async function GET(request: NextRequest) {
         mood: log.mood ?? null,
         proteinConsumed: log.proteinConsumed ?? null,
         waistCircumference: log.waistCircumference ?? null,
+        loggingMode: log.loggingMode ?? 'tracked',
+        adherenceTier: log.adherenceTier ?? null,
+        proteinTier: log.proteinTier ?? null,
+        estimatedRangeKcal:
+          log.retrospectiveCaloriesMin != null && log.retrospectiveCaloriesMax != null
+            ? [log.retrospectiveCaloriesMin, log.retrospectiveCaloriesMax]
+            : null,
+        recallText: log.recallText ? log.recallText.slice(0, 220) : null,
       }));
 
     const settingsPayload = settingsForPayload

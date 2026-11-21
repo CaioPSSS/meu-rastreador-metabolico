@@ -20,6 +20,7 @@ model UserSettings {
                     previousCalorieTarget Int?     // Meta anterior (para auditoria de mudanças)
       lastRecalcAt         DateTime? // Quando a meta calórica foi ajustada pela última vez
         recalcReason         String?   // Motivo do ajuste (ex: "weekly_cycle", "ai_decision", "initial")
+        adherenceScaleConfig Json?     // Calibração personalizada dos % da escala qualitativa e fatores de proteína
           createdAt            DateTime @default(now())
             updatedAt            DateTime @updatedAt
 }
@@ -27,15 +28,27 @@ model UserSettings {
 model DailyLog {
       date             String   @id // Formato ISO "YYYY-MM-DD" (evita problemas de timezone)
         weight           Float?   // Peso em kg (opcional)
-          caloriesConsumed Int?     // Calorias ingeridas (opcional)
+          caloriesConsumed Int?     // Calorias ingeridas totais (exatas ou estimadas)
             caloriesBurned   Int?     // Calorias gastas com exercícios (opcional)
-              trainingType     String   // "Descanso", "Musculação", "Corrida", "Híbrido", "Livre"
+              trainingType     String   // "Descanso", "Musculação", "Corrida", "Híbrido", ("Livre" legado)
                 sleepHours       Float?   // Horas de sono reportadas
                   waterIntake      Int?     // Água ingerida em ml
                     stressLevel      Int?     // Nível subjetivo de estresse 1-5
                       mood             String?  // Humor diário
-                      proteinConsumed Int?     // Proteína consumida em gramas
+                      proteinConsumed Int?     // Proteína consumida total em gramas
                       waistCircumference Float? // Circunferência da cintura em cm
+
+  // Metadados de Registro Retrospectivo & Confiabilidade
+  loggingMode              String   @default("tracked") // "tracked" | "partial_completed" | "retrospective_recall" | "retrospective_scale" | "untracked"
+  adherenceTier            String?  // "below" | "on_target" | "minor_deviation" | "off_diet" | "binge"
+  proteinTier              String?  // "low" | "normal" | "high"
+  retrospectiveCalories    Int?     // Parcela estimada retrospectivamente (em parcial = apenas o restante)
+  retrospectiveProtein     Int?     // Proteína estimada retrospectivamente
+  retrospectiveCaloriesMin Int?     // Limite inferior da faixa de incerteza (kcal)
+  retrospectiveCaloriesMax Int?     // Limite superior da faixa de incerteza (kcal)
+  recallText               String?  @db.Text // Relato em linguagem natural (recordatório alimentar)
+  recallBreakdown          Json?    // Itens/blocos estruturados estimados pela IA
+
                         createdAt        DateTime @default(now())
 
   @@index([date(sort: Desc)])

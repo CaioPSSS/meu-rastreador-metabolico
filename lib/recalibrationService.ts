@@ -38,7 +38,8 @@ REGRAS OBRIGATÓRIAS:
 4. Se a tendência de peso já estiver dentro de 50% da taxa desejada, mantenha a meta.
 5. Justifique em exatamente 2 frases, citando os números específicos que motivaram a decisão.
 6. Retorne APENAS JSON válido, sem markdown, sem texto adicional fora do JSON.
-7. O usuário recebe um bônus diário de 65% das calorias queimadas em exercício (eat-back equilibrado, dados do Strava e cálculos baseados em séries/RPE/peso). Considere isso ao avaliar se a meta calórica BASE precisa de ajuste — a meta base é o alvo SEM exercício.`;
+7. O usuário recebe um bônus diário de 65% das calorias queimadas em exercício (eat-back equilibrado, dados do Strava e cálculos baseados em séries/RPE/peso). Considere isso ao avaliar se a meta calórica BASE precisa de ajuste — a meta base é o alvo SEM exercício.
+8. Considere a proporção de dias exatos (pesados) vs. estimados/retrospectivos (recordatório IA, parcial completado ou escala rápida). Quando a estagnação ou ganho de peso coincidir com dias marcados como fuga alimentar (minor_deviation, off_diet ou binge), trate como desvio comportamental e NÃO reduza a meta base por falsa queda metabólica.`;
 
 // ---------------------------------------------------------------------------
 // Construção do prompt de arbitragem
@@ -53,13 +54,24 @@ function buildArbiterPrompt(
     ? JSON.stringify(recentSummaries, null, 2)
     : 'Sem histórico anterior disponível.';
 
+  const modeSummary =
+    `${signals.exactDaysCount} exatos, ${signals.loggingModeCounts.partial_completed} parciais completados, ` +
+    `${signals.loggingModeCounts.retrospective_recall} recordatórios IA, ${signals.loggingModeCounts.retrospective_scale} escalas rápidas ` +
+    `(dias efetivos ponderados: ${signals.effectiveCalorieDays})`;
+
+  const adherenceEntries = Object.entries(signals.adherenceBreakdown)
+    .filter(([, count]) => (count ?? 0) > 0)
+    .map(([tier, count]) => `${tier}: ${count}`)
+    .join(', ');
+
   return `SINAIS DO MOTOR (calculados deterministicamente — não questione os valores):
-- TDEE empírico (EWMA): ${signals.tdeeEmpirical ?? 'insuficiente'} kcal
+- TDEE empírico (EWMA, ponderado por confiabilidade): ${signals.tdeeEmpirical ?? 'insuficiente'} kcal
 - Tendência de peso (últimos 7d): ${signals.weightTrendKgPerWeek ?? 'insuficiente'} kg/semana (positivo = ganho, negativo = perda)
-- Calorias médias consumidas: ${signals.avgCaloriesIn ?? 'insuficiente'} kcal/dia
-- Compliance calórico: ${signals.calorieCompliance}% (dias com consumo dentro de ±150 kcal da meta)
+- Calorias médias consumidas (ponderadas): ${signals.avgCaloriesIn ?? 'insuficiente'} kcal/dia
+- Compliance calórico: ${signals.calorieCompliance}% (dias com consumo dentro de ±150 kcal da meta e sem fuga alimentar)
 - Compliance proteico: ${signals.avgProteinPerKg ?? 'insuficiente'} g/kg (referência: ≥1.6 g/kg)
-- Qualidade dos dados: ${signals.confidence.toUpperCase()} (${signals.calorieEntriesCount} registros calóricos, ${signals.weightEntriesCount} pesagens nos últimos 14 dias)
+- Qualidade dos dados: ${signals.confidence.toUpperCase()} — ${modeSummary} | ${signals.weightEntriesCount} pesagens nos últimos 14 dias
+- Fugas/Escala retrospectiva na janela: ${adherenceEntries || 'nenhum dia retrospectivo'}
 - Gasto médio de exercício (dias de treino): ${signals.avgExerciseBurn ?? 'sem dados'} kcal/dia (${signals.trainingDaysCount ?? 0} dias de treino nos últimos 14 dias). Fator eat-back de 65% é aplicado ao orçamento diário visível do usuário.
 - Meta calórica atual: ${settings.currentCalorieTarget} kcal/dia
 - Objetivo: ${settings.goal} | Taxa semanal desejada: ${settings.weeklyRate} kg/semana
@@ -223,9 +235,9 @@ export async function runRecalibration(apiKey: string): Promise<{
   // 3. Dados insuficientes → não chamar IA
   if (signals.confidence === 'low') {
     baseResult.reasoning =
-      `Dados insuficientes para recalibração: ${signals.calorieEntriesCount} registros calóricos` +
-      ` e ${signals.weightEntriesCount} pesagens nos últimos 14 dias.` +
-      ` Mínimo necessário: 7 registros e 4 pesagens. Meta mantida em ${settings.currentCalorieTarget} kcal.`;
+      `Dados insuficientes para recalibração: ${signals.effectiveCalorieDays} dias efetivos ponderados` +
+      ` (${signals.exactDaysCount} exatos, ${signals.estimatedDaysCount} estimados) e ${signals.weightEntriesCount} pesagens nos últimos 14 dias.` +
+      ` Mínimo necessário: 7 dias efetivos, 4 dias exatos e 4 pesagens. Meta mantida em ${settings.currentCalorieTarget} kcal.`;
     return { result: baseResult, signals, weekSummary };
   }
 

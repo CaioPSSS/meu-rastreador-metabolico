@@ -1,6 +1,13 @@
 import DashboardClient from './components/DashboardClient';
 import { prisma } from '@/lib/prisma';
 import { generateInsights } from '@/lib/metabolicAlgo';
+import {
+  normalizeAdherenceScaleConfig,
+  normalizeAdherenceTier,
+  normalizeLoggingMode,
+  normalizeProteinTier,
+  RecallBreakdownItem,
+} from '@/lib/retrospectiveConfig';
 
 // Desativa o cache estático do Next.js para esta rota inteira
 export const dynamic = 'force-dynamic';
@@ -23,12 +30,26 @@ export default async function Home() {
     mood: log.mood ?? null,
     proteinConsumed: log.proteinConsumed ?? null,
     waistCircumference: log.waistCircumference ?? null,
+    loggingMode: normalizeLoggingMode(log.loggingMode),
+    adherenceTier: normalizeAdherenceTier(log.adherenceTier),
+    proteinTier: normalizeProteinTier(log.proteinTier),
+    retrospectiveCalories: log.retrospectiveCalories ?? null,
+    retrospectiveProtein: log.retrospectiveProtein ?? null,
+    retrospectiveCaloriesMin: log.retrospectiveCaloriesMin ?? null,
+    retrospectiveCaloriesMax: log.retrospectiveCaloriesMax ?? null,
+    recallText: log.recallText ?? null,
+    recallBreakdown: Array.isArray(log.recallBreakdown)
+      ? (log.recallBreakdown as unknown as RecallBreakdownItem[])
+      : null,
   }));
 
-  const formattedSettings = settings ? {
-    ...settings,
-    lastRecalcAt: settings.lastRecalcAt?.toISOString() || null,
-  } : null;
+  const formattedSettings = settings
+    ? {
+        ...settings,
+        lastRecalcAt: settings.lastRecalcAt?.toISOString() || null,
+        adherenceScaleConfig: normalizeAdherenceScaleConfig(settings.adherenceScaleConfig),
+      }
+    : null;
 
   const insights = generateInsights(logs, settings ? [settings] : []);
 

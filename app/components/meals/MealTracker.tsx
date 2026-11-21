@@ -8,6 +8,8 @@ import {
   ChevronLeft,
   ChevronRight,
   RefreshCw,
+  History,
+  Sparkles,
 } from 'lucide-react';
 import MacroSummaryBar from './MacroSummaryBar';
 import MealCard, { MealData } from './MealCard';
@@ -19,6 +21,13 @@ import QuickAddModal from './QuickAddModal';
 import CustomFoodModal from './CustomFoodModal';
 import { CatalogFoodItem } from '@/lib/foodCatalog/search';
 import { getLocalISODate } from '@/lib/dateUtils';
+import { Log } from '@/app/hooks/useMetabolicData';
+import {
+  LOGGING_MODE_META,
+  getAdherenceTierMeta,
+  isEstimatedLoggingMode,
+  normalizeLoggingMode,
+} from '@/lib/retrospectiveConfig';
 
 export interface MealTotals {
   calories: number;
@@ -34,6 +43,8 @@ interface MealTrackerProps {
   calorieTarget: number;
   userWeight?: number | null;
   caloriesBurned?: number | null;
+  dayLog?: Log | null;
+  onOpenRetrospective?: () => void;
   onMealsUpdated?: () => void;
   onTotalsChange?: (totals: MealTotals) => void;
 }
@@ -44,6 +55,8 @@ export default function MealTracker({
   calorieTarget,
   userWeight,
   caloriesBurned,
+  dayLog,
+  onOpenRetrospective,
   onMealsUpdated,
   onTotalsChange,
 }: MealTrackerProps) {
@@ -194,6 +207,20 @@ export default function MealTracker({
 
   const todayIso = getLocalISODate();
   const isToday = selectedDate === todayIso;
+  const dayMode = normalizeLoggingMode(dayLog?.loggingMode);
+  const isRetrospectiveDay = Boolean(dayLog && isEstimatedLoggingMode(dayMode));
+  const adherenceMeta = getAdherenceTierMeta(dayLog?.adherenceTier);
+
+  // Totais efetivos exibidos na barra: se o dia tem estimativa retrospectiva/parcial, reflete o total real do dia
+  const displayedTotals: MealTotals = isRetrospectiveDay && dayLog
+    ? {
+        calories: dayLog.caloriesConsumed ?? totals.calories,
+        protein: dayLog.proteinConsumed ?? totals.protein,
+        carbs: totals.carbs,
+        fat: totals.fat,
+        fiber: totals.fiber,
+      }
+    : totals;
 
   return (
     <section className="space-y-5">
@@ -208,48 +235,122 @@ export default function MealTracker({
               Diário de Refeições & Macros
             </h2>
             <p className="text-xs text-slate-400">
-              Rastreamento detalhado por alimento com leitor de código de barras e IA
+              Rastreamento detalhado por alimento, código de barras, IA e registro retrospectivo
             </p>
           </div>
         </div>
 
-        {/* Seletor de Data */}
-        <div className="flex items-center gap-1.5 self-start sm:self-center bg-slate-900/80 border border-slate-800 p-1 rounded-xl">
-          <button
-            type="button"
-            onClick={() => handleShiftDate(-1)}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
-            title="Dia anterior"
-          >
-            <ChevronLeft className="h-4 w-4" />
-          </button>
+        <div className="flex items-center gap-2 flex-wrap self-start sm:self-center">
+          {/* Botão de Registro Retrospectivo / Completar Dia */}
+          {onOpenRetrospective && (
+            <button
+              type="button"
+              onClick={onOpenRetrospective}
+              className={`px-3 py-2 rounded-xl text-xs font-semibold border transition flex items-center gap-1.5 ${
+                isRetrospectiveDay
+                  ? 'bg-amber-500/15 border-amber-400/40 text-amber-200 hover:bg-amber-500/25'
+                  : totals.calories > 0
+                    ? 'bg-indigo-500/15 border-indigo-500/35 text-indigo-200 hover:bg-indigo-500/25'
+                    : 'bg-slate-900/90 border-slate-700 text-slate-300 hover:border-amber-400/50 hover:text-amber-200'
+              }`}
+              title="Registrar dia sem pesagem (escala rápida ou recordatório via IA)"
+            >
+              {isRetrospectiveDay ? (
+                <>
+                  <Sparkles className="h-3.5 w-3.5" /> Editar Retrospectivo
+                </>
+              ) : totals.calories > 0 ? (
+                <>
+                  <History className="h-3.5 w-3.5" /> Completar Dia Parcial
+                </>
+              ) : (
+                <>
+                  <History className="h-3.5 w-3.5" /> Registro Retrospectivo
+                </>
+              )}
+            </button>
+          )}
 
-          <div className="flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-slate-200">
-            <Calendar className="h-3.5 w-3.5 text-indigo-400" />
-            <span>
-              {isToday
-                ? 'Hoje'
-                : new Date(`${selectedDate}T12:00:00Z`).toLocaleDateString('pt-BR', {
-                    day: '2-digit',
-                    month: 'short',
-                  })}
-            </span>
+          {/* Seletor de Data */}
+          <div className="flex items-center gap-1.5 bg-slate-900/80 border border-slate-800 p-1 rounded-xl">
+            <button
+              type="button"
+              onClick={() => handleShiftDate(-1)}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+              title="Dia anterior"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+
+            <div className="flex items-center gap-1.5 px-3 py-1 text-xs font-semibold text-slate-200">
+              <Calendar className="h-3.5 w-3.5 text-indigo-400" />
+              <span>
+                {isToday
+                  ? 'Hoje'
+                  : new Date(`${selectedDate}T12:00:00Z`).toLocaleDateString('pt-BR', {
+                      day: '2-digit',
+                      month: 'short',
+                    })}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => handleShiftDate(1)}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
+              title="Próximo dia"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
           </div>
-
-          <button
-            type="button"
-            onClick={() => handleShiftDate(1)}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
-            title="Próximo dia"
-          >
-            <ChevronRight className="h-4 w-4" />
-          </button>
         </div>
       </div>
 
+      {/* Banner de Status Retrospectivo quando o dia é estimado/parcial */}
+      {isRetrospectiveDay && dayLog && (
+        <div className="rounded-2xl border border-amber-500/30 bg-amber-500/8 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-xs font-bold text-amber-200">
+                {LOGGING_MODE_META[dayMode].label}
+              </span>
+              {adherenceMeta && (
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-900/80 border border-amber-500/30 text-amber-200">
+                  {adherenceMeta.emoji} {adherenceMeta.label}
+                </span>
+              )}
+              {dayLog.retrospectiveCaloriesMin != null && dayLog.retrospectiveCaloriesMax != null && (
+                <span className="text-[11px] text-slate-400">
+                  Faixa: {dayLog.retrospectiveCaloriesMin}–{dayLog.retrospectiveCaloriesMax} kcal
+                </span>
+              )}
+            </div>
+            {dayLog.recallText && (
+              <p className="text-xs text-slate-300/90 italic line-clamp-2">
+                “{dayLog.recallText}”
+              </p>
+            )}
+            {dayMode === 'partial_completed' && totals.calories > 0 && (
+              <p className="text-[11px] text-slate-400">
+                {totals.calories} kcal pesadas + ~{dayLog.retrospectiveCalories ?? 0} kcal estimadas no restante do dia.
+              </p>
+            )}
+          </div>
+          {onOpenRetrospective && (
+            <button
+              type="button"
+              onClick={onOpenRetrospective}
+              className="self-start sm:self-center px-3 py-1.5 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-amber-500/30 text-xs font-semibold text-amber-200 transition shrink-0"
+            >
+              Ajustar
+            </button>
+          )}
+        </div>
+      )}
+
       {/* ── Barra de Resumo de Macros e Calorias ───────────────────────────── */}
       <MacroSummaryBar
-        totals={totals}
+        totals={displayedTotals}
         calorieTarget={calorieTarget}
         userWeight={userWeight}
         caloriesBurned={caloriesBurned}

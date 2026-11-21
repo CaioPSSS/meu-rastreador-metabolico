@@ -1,5 +1,11 @@
 import { DailyLog, UserSettings } from '@prisma/client';
 import { getDaysAgoLocalISODate } from './dateUtils';
+import {
+  getLoggingModeWeight,
+  isEstimatedLoggingMode,
+  isHeavyOffDietTier,
+  normalizeLoggingMode,
+} from './retrospectiveConfig';
 
 type SetupData = {
   age: number;
@@ -38,6 +44,12 @@ export function calculateInitialTarget(data: SetupData): number {
 function average(values: number[]): number {
   if (values.length === 0) return 0;
   return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+function weightedAverage(entries: Array<{ value: number; weight: number }>): number {
+  const totalWeight = entries.reduce((sum, e) => sum + e.weight, 0);
+  if (totalWeight <= 0) return 0;
+  return entries.reduce((sum, e) => sum + e.value * e.weight, 0) / totalWeight;
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -158,6 +170,8 @@ export function shouldRecalculate(
 //
 // Melhorias:
 //   - EWMA ao inves de regressao OLS (mais estavel contra outliers)
+//   - Media ponderada por confiabilidade do registro (pesado vs retrospectivo)
+//   - Trava de minimo de dias exatos para proteger TDEE em periodos longos fora
 //   - caloriesBurned incorporado como contexto direcional (fator 0.15)
 //   - Constante de energia mista 6200 kcal/kg (mais realista que 7700 puro)
 //   - Zona de estabilidade com criterio OR considerando eat-back de exercicio
@@ -173,19 +187,28 @@ export function recalculateAdaptiveTarget(logs: DailyLog[], settings: UserSettin
   const last14Days = sortedLogs.slice(-14);
   const last21Days = sortedLogs.slice(-21);
 
-  const calories = last14Days
-    .map((l) => l.caloriesConsumed)
-    .filter((c): c is number => c !== null);
+  const weightedCalories = last14Days
+    .filter((l) => l.caloriesConsumed !== null && getLoggingModeWeight(l.loggingMode, true) > 0)
+    .map((l) => ({
+      value: l.caloriesConsumed as number,
+      weight: getLoggingModeWeight(l.loggingMode, true),
+      isExact: normalizeLoggingMode(l.loggingMode) === 'tracked',
+    }));
+
+  const effectiveCalorieDays = weightedCalories.reduce((sum, entry) => sum + entry.weight, 0);
+  const exactDaysCount = weightedCalories.filter((entry) => entry.isExact).length;
 
   const validWeightEntries = last21Days.filter((l) => l.weight !== null);
 
-  if (validWeightEntries.length < 4 || calories.length < 10) {
+  // Exige mínimo de dias efetivos ponderados (>= 7) e mínimo de dias exatos (>= 4)
+  // para evitar distorção de meta após períodos longos sem pesagem.
+  if (validWeightEntries.length < 4 || effectiveCalorieDays < 7 || exactDaysCount < 4) {
     return config.currentCalorieTarget;
   }
 
   // EWMA para tendencia de peso (mais robusta que OLS)
   const { trendKgPerDay } = calculateEWMATrend(last21Days);
-  const avgCaloriesIn = average(calories);
+  const avgCaloriesIn = weightedAverage(weightedCalories);
 
   // Constante de tecido misto: 6200 kcal/kg
   // Mais realista para mudancas de peso corporal observadas (gordura + glicogenio + agua)
@@ -252,12 +275,26 @@ export function generateInsights(logs: DailyLog[], settings: UserSettings[]): st
   const currentTarget = settings[0].currentCalorieTarget;
   const recent = [...logs].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 7);
 
-  const weekCalories = recent.map((l) => l.caloriesConsumed).filter((c): c is number => c !== null);
+  const weekWeightedCalories = recent
+    .filter((l) => l.caloriesConsumed !== null && getLoggingModeWeight(l.loggingMode, true) > 0)
+    .map((l) => ({
+      value: l.caloriesConsumed as number,
+      weight: getLoggingModeWeight(l.loggingMode, true),
+    }));
   const weekSleep = recent.map((l) => l.sleepHours).filter((s): s is number => s !== null);
   const weekWater = recent.map((l) => l.waterIntake).filter((w): w is number => w !== null);
   const weekStress = recent.map((l) => l.stressLevel).filter((s): s is number => s !== null);
-  const weekProtein = recent.map((l) => l.proteinConsumed).filter((p): p is number => p !== null);
+  const weekWeightedProtein = recent
+    .filter((l) => l.proteinConsumed !== null && getLoggingModeWeight(l.loggingMode, true) > 0)
+    .map((l) => ({
+      value: l.proteinConsumed as number,
+      weight: getLoggingModeWeight(l.loggingMode, true),
+    }));
   const weekWeights = recent.map((l) => l.weight).filter((w): w is number => w !== null);
+  const estimatedDaysThisWeek = recent.filter(
+    (l) => l.caloriesConsumed !== null && isEstimatedLoggingMode(l.loggingMode)
+  ).length;
+  const heavyOffDietDays = recent.filter((l) => isHeavyOffDietTier(l.adherenceTier)).length;
 
   const insights: string[] = [];
 
@@ -266,19 +303,29 @@ export function generateInsights(logs: DailyLog[], settings: UserSettings[]): st
   const avgExerciseBonus = weekExerciseBonuses.length > 0 ? average(weekExerciseBonuses) : 0;
   const effectiveTarget = currentTarget + avgExerciseBonus;
 
-  if (weekCalories.length >= 4) {
-    const avgCalories = average(weekCalories);
+  if (weekWeightedCalories.length >= 4) {
+    const avgCalories = weightedAverage(weekWeightedCalories);
     if (avgCalories > effectiveTarget + 150) {
-      insights.push('A media de ingestao esta acima da meta ajustada com exercicio. Ajuste refeicoes para reduzir o excesso calorico.');
+      insights.push('A media ponderada de ingestao esta acima da meta ajustada com exercicio. Ajuste refeicoes para reduzir o excesso calorico.');
     } else if (avgCalories < effectiveTarget - 150) {
-      insights.push('A ingestao media esta abaixo da meta ajustada com exercicio. Atencao para nao reduzir demais se houver desconforto.');
+      insights.push('A ingestao media ponderada esta abaixo da meta ajustada com exercicio. Atencao para nao reduzir demais se houver desconforto.');
     } else {
       insights.push('A ingestao calorica media esta alinhada com a meta atual.');
     }
   }
 
-  if (weekProtein.length >= 3 && weekWeights.length >= 2) {
-    const avgProtein = average(weekProtein);
+  if (estimatedDaysThisWeek >= 4) {
+    insights.push(
+      `Voce teve ${estimatedDaysThisWeek} dias estimados/retrospectivos na ultima semana. O motor protegeu sua meta contra distorcoes enquanto voce retoma a pesagem.`
+    );
+  } else if (heavyOffDietDays >= 2) {
+    insights.push(
+      `Foram registrados ${heavyOffDietDays} dias de fuga mais intensa na semana. Foque na consistencia dos proximos dias antes de avaliar ajustes na meta.`
+    );
+  }
+
+  if (weekWeightedProtein.length >= 3 && weekWeights.length >= 2) {
+    const avgProtein = weightedAverage(weekWeightedProtein);
     const avgWeight = average(weekWeights);
     const proteinPerKg = avgProtein / avgWeight;
     if (proteinPerKg < 1.6) {
