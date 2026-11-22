@@ -105,8 +105,13 @@ export default function CustomFoodModal({
   };
 
   return (
-    <ModalPortal isOpen={isOpen}>
-      <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+    <ModalPortal isOpen={isOpen} onClose={handleCloseModal} ariaLabel="Cadastrar Alimento Personalizado">
+      <div
+        className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) handleCloseModal();
+        }}
+      >
         <div className="w-full max-w-lg bg-slate-900 border border-slate-700/80 rounded-2xl p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto my-auto">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2 text-indigo-400">
@@ -116,6 +121,7 @@ export default function CustomFoodModal({
           <button
             type="button"
             onClick={handleCloseModal}
+            aria-label="Fechar cadastro de alimento"
             className="p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition"
           >
             <X className="h-5 w-5" />

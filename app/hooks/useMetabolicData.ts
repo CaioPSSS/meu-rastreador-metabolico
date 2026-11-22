@@ -25,6 +25,8 @@ export interface Log {
   stressLevel: number | null;
   mood: string | null;
   proteinConsumed: number | null;
+  carbsConsumed?: number | null;
+  fatConsumed?: number | null;
   waistCircumference: number | null;
   loggingMode?: LoggingMode;
   adherenceTier?: AdherenceTier | null;
@@ -39,12 +41,15 @@ export interface Log {
 
 export interface Settings {
   currentCalorieTarget: number;
+  previousCalorieTarget?: number | null;
   age: number;
   height: number;
+  gender?: string;
+  activityLevel?: number;
   goal: string;
   weeklyRate: number;
   lastRecalcAt: string | null;   // ISO timestamp do último recálculo
-  recalcReason: string | null;   // 'weekly_cycle' | 'ai_decision' | 'initial'
+  recalcReason: string | null;   // 'weekly_cycle' | 'ai_decision' | 'initial' | 'phase_change' | 'manual_override'
   adherenceScaleConfig?: AdherenceScaleConfig;
 }
 
@@ -179,7 +184,7 @@ export function useMetabolicData(
     const backupLogs = logs;
     setLogs((currentLogs) => {
       const filteredLogs = currentLogs.filter((entry) => entry.date !== optimisticLog.date);
-      return [optimisticLog, ...filteredLogs];
+      return [optimisticLog, ...filteredLogs].sort((a, b) => b.date.localeCompare(a.date));
     });
 
     try {

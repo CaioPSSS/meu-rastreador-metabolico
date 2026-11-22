@@ -15,12 +15,20 @@ import {
   estimateDietaryRecall,
 } from '@/lib/ai/dietaryRecallEstimate';
 import { dietaryRecallPostSchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
+import { checkRateLimit } from '@/lib/rateLimit';
 
 export const maxDuration = 60;
 
 export async function POST(request: NextRequest) {
   const authError = requireApiAuth(request);
   if (authError) return authError;
+
+  const rateLimited = checkRateLimit(request, {
+    scope: 'ai:dietary-recall',
+    maxRequests: 15,
+    windowMs: 10 * 60 * 1000,
+  });
+  if (rateLimited) return rateLimited;
 
   const json = await parseJsonBody(request);
   if (!json.ok) return json.response;

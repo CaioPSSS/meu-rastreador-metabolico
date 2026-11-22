@@ -40,26 +40,41 @@ export const setupPostSchema = z.object({
   weeklyRate: z.coerce.number().finite().min(-2.0).max(2.0),
 });
 
-export const setupPatchSchema = z.object({
-  adherenceScaleConfig: z.object({
-    caloriesPct: z
+export const setupPatchSchema = z
+  .object({
+    age: z.coerce.number().finite().int().min(12).max(110).optional(),
+    height: z.coerce.number().finite().min(100).max(250).optional(),
+    gender: z.enum(['M', 'F']).optional(),
+    activityLevel: z.coerce.number().finite().min(1.1).max(2.5).optional(),
+    goal: z.enum(['loss', 'maintenance', 'gain']).optional(),
+    weeklyRate: z.coerce.number().finite().min(-2.0).max(2.0).optional(),
+    currentCalorieTarget: z.coerce.number().finite().int().min(1000).max(6500).optional(),
+    recalculateTarget: z.boolean().optional(),
+    recalcReason: z.string().trim().max(40).optional(),
+    adherenceScaleConfig: z
       .object({
-        below: z.coerce.number().finite().min(-100).max(0).optional(),
-        on_target: z.coerce.number().finite().min(-30).max(30).optional(),
-        minor_deviation: z.coerce.number().finite().min(0).max(100).optional(),
-        off_diet: z.coerce.number().finite().min(0).max(200).optional(),
-        binge: z.coerce.number().finite().min(0).max(300).optional(),
+        caloriesPct: z
+          .object({
+            below: z.coerce.number().finite().min(-100).max(0).optional(),
+            on_target: z.coerce.number().finite().min(-30).max(30).optional(),
+            minor_deviation: z.coerce.number().finite().min(0).max(100).optional(),
+            off_diet: z.coerce.number().finite().min(0).max(200).optional(),
+            binge: z.coerce.number().finite().min(0).max(300).optional(),
+          })
+          .optional(),
+        proteinFactor: z
+          .object({
+            low: z.coerce.number().finite().min(0).max(3).optional(),
+            normal: z.coerce.number().finite().min(0).max(3).optional(),
+            high: z.coerce.number().finite().min(0).max(3).optional(),
+          })
+          .optional(),
       })
       .optional(),
-    proteinFactor: z
-      .object({
-        low: z.coerce.number().finite().min(0).max(3).optional(),
-        normal: z.coerce.number().finite().min(0).max(3).optional(),
-        high: z.coerce.number().finite().min(0).max(3).optional(),
-      })
-      .optional(),
-  }),
-});
+  })
+  .refine((obj) => Object.keys(obj).length > 0, {
+    message: 'Nenhum campo válido fornecido para atualização.',
+  });
 
 export const dailyLogPostSchema = z.object({
   date: isoDateSchema,
@@ -126,6 +141,7 @@ const mealItemInputSchema = z.object({
   fat: z.coerce.number().finite().min(0).default(0),
   fiber: optionalNullableNumber(0, 1000),
   foodItemId: z.string().trim().max(100).nullable().optional(),
+  source: z.enum(['catalog', 'custom', 'quick_add', 'vision_ai', 'barcode', 'ocr']).optional(),
   isQuickAdd: z.boolean().optional(),
 });
 
@@ -181,7 +197,7 @@ export const imageAiPostSchema = z.object({
   image: z
     .string()
     .min(10, 'Imagem em base64 não fornecida.')
-    .max(3_500_000, 'Imagem muito grande. Reduza a resolução ou envie uma foto menor.')
+    .max(3_200_000, 'Imagem muito grande. Reduza a resolução ou envie uma foto menor.')
     .refine(
       (s) => !s.startsWith('data:') || /^data:image\/(jpeg|jpg|png|webp|gif|heic);base64,/i.test(s),
       { message: 'Formato de imagem inválido.' },
@@ -196,6 +212,7 @@ export const trainerActivityPostSchema = z.object({
   trainingType: z.string().trim().min(1).max(60).optional(),
   workoutTitle: z.string().trim().max(120).optional(),
   durationMinutes: optionalNullableNumber(0, 1440),
+  durationMin: optionalNullableNumber(0, 1440),
   sessionRpe: optionalNullableNumber(1, 10),
   sleepHours: optionalNullableNumber(0, 24),
   bodyWeightKg: optionalNullableNumber(20, 350),

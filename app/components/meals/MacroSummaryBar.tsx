@@ -29,19 +29,19 @@ export default function MacroSummaryBar({
   const calPct = Math.min(Math.round((totals.calories / Math.max(adjustedTarget, 1)) * 100), 150);
   const remainingCal = adjustedTarget - totals.calories;
 
-  // Meta proteica estimada: 2.0g/kg ou padrão de 150g
-  const estimatedProteinTarget = userWeight ? Math.round(userWeight * 2.0) : 150;
+  // Meta proteica unificada: 1.8g/kg (ou padrão de 140g)
+  const estimatedProteinTarget = userWeight ? Math.round(userWeight * 1.8) : 140;
   const protPct = Math.min(Math.round((totals.protein / Math.max(estimatedProteinTarget, 1)) * 100), 150);
 
   // Distribuição percentual dos 3 macronutrientes (base calorias dos macros: P=4, C=4, G=9)
-  const calFromProt = totals.protein * 4;
-  const calFromCarb = totals.carbs * 4;
-  const calFromFat = totals.fat * 9;
+  const calFromProt = Math.round(totals.protein * 4);
+  const calFromCarb = Math.round(totals.carbs * 4);
+  const calFromFat = Math.round(totals.fat * 9);
   const totalMacroCal = calFromProt + calFromCarb + calFromFat;
 
   const protDist = totalMacroCal > 0 ? Math.round((calFromProt / totalMacroCal) * 100) : 33;
   const carbDist = totalMacroCal > 0 ? Math.round((calFromCarb / totalMacroCal) * 100) : 33;
-  const fatDist = totalMacroCal > 0 ? Math.round((calFromFat / totalMacroCal) * 100) : 34;
+  const fatDist = totalMacroCal > 0 ? 100 - protDist - carbDist : 34;
 
   return (
     <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4 shadow-xl">

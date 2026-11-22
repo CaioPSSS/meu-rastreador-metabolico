@@ -164,9 +164,10 @@ export default function MealVisionModal({
         amount: item.estimatedGrams,
         unit: 'g',
         calories: Math.round(item.calories * calorieScale),
-        protein: item.protein,
-        carbs: item.carbs,
-        fat: item.fat,
+        protein: Math.round(item.protein * calorieScale * 10) / 10,
+        carbs: Math.round(item.carbs * calorieScale * 10) / 10,
+        fat: Math.round(item.fat * calorieScale * 10) / 10,
+        source: 'vision_ai' as const,
         isQuickAdd: false,
       }));
 
@@ -209,8 +210,13 @@ export default function MealVisionModal({
   };
 
   return (
-    <ModalPortal isOpen={isOpen}>
-      <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 p-3 sm:p-4 backdrop-blur-md">
+    <ModalPortal isOpen={isOpen} onClose={onClose} ariaLabel="Estimar Prato por Foto (IA)">
+      <div
+        className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 p-3 sm:p-4 backdrop-blur-md"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+      >
         <div className="w-full max-w-2xl bg-slate-900 border border-slate-700/80 rounded-3xl p-5 sm:p-6 shadow-2xl space-y-5 max-h-[92vh] overflow-y-auto flex flex-col my-auto">
           {/* Header */}
           <div className="flex items-center justify-between shrink-0">

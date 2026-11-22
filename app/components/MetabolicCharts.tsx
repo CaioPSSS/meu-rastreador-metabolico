@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 import {
   LineChart, Line, ComposedChart, Area, Bar, Cell, XAxis, YAxis,
   CartesianGrid, Tooltip, Legend, ResponsiveContainer,
@@ -8,10 +8,10 @@ import {
 } from 'recharts';
 import { Flame, TrendingDown, TrendingUp, Droplets, Heart, Calendar } from 'lucide-react';
 import { Log, Settings } from '@/app/hooks/useMetabolicData';
-import { EXERCISE_EATBACK_FACTOR } from '@/lib/metabolicAlgo';
+import { EXERCISE_EATBACK_FACTOR, normalizeWeeklyRateForGoal } from '@/lib/metabolicAlgo';
 import {
   average, calcEWMASlopeForChart, calculateEMAForChart, clampScore,
-  formatDateShort, ENERGY_PER_KG_MIXED, PROTEIN_MIN_PER_KG, SLEEP_TARGET_H, WATER_TARGET_ML
+  formatDateShort, ENERGY_PER_KG_MIXED, SLEEP_TARGET_H, WATER_TARGET_ML
 } from '@/lib/chartUtils';
 import {
   LOGGING_MODE_META,
@@ -86,83 +86,157 @@ function CustomTooltip({ active, payload, label }: CustomTooltipProps) {
 }
 
 const TIME_WINDOWS: ReadonlyArray<7 | 14 | 30> = [7, 14, 30];
+const UNIFIED_PROTEIN_TARGET_PER_KG = 1.8;
 
-export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps) {
+const MetabolicCharts = memo(function MetabolicCharts({ logs, settings }: MetabolicChartsProps) {
   const [timeWindow, setTimeWindow] = useState<7 | 14 | 30>(14);
 
-  // ── Pre-processamento ──────────────────────────────────────────────────────
-  const orderedLogs = [...logs].reverse(); // cronológico: antigo -> recente
-  const recentLogs = orderedLogs.slice(-timeWindow);
+  const computed = useMemo(() => {
+    const orderedLogs = [...logs].reverse(); // cronológico: antigo -> recente
+    const recentLogs = orderedLogs.slice(-timeWindow);
 
-  // ── 1. Tendência Preditiva de Peso (EWMA) ──────────────────────────────────
-  const weightValues = orderedLogs.map((log) => (typeof log.weight === 'number' ? log.weight : null));
-  const emaSeries = calculateEMAForChart(weightValues, 7);
+    // ── 1. Tendência Preditiva de Peso (EWMA) ────────────────────────────────
+    const weightValues = orderedLogs.map((log) => (typeof log.weight === 'number' ? log.weight : null));
+    const emaSeries = calculateEMAForChart(weightValues, 7);
 
-  const weightPoints = orderedLogs
-    .filter((log): log is Log & { weight: number } => typeof log.weight === 'number')
-    .slice(-timeWindow)
-    .map((log) => ({ date: log.date, value: log.weight }));
+    const weightPoints = orderedLogs
+      .filter((log): log is Log & { weight: number } => typeof log.weight === 'number')
+      .slice(-timeWindow)
+      .map((log) => ({ date: log.date, value: log.weight }));
 
-  // Projeção usando EWMA local
-  const slopeKgPerDay = calcEWMASlopeForChart(weightPoints);
-  const lastLogWithWeight = weightPoints[weightPoints.length - 1];
+    const slopeKgPerDay = calcEWMASlopeForChart(weightPoints);
+    const lastLogWithWeight = weightPoints[weightPoints.length - 1];
 
-  const predictiveData: Array<{
-    data: string;
-    'Peso Real': number | null;
-    'Peso EWMA': number | null;
-    'Projeção de Peso': number | null;
-  }> = recentLogs.map((log) => {
-    const origIndex = orderedLogs.findIndex((l) => l.date === log.date);
-    return {
-      data: formatDateShort(log.date),
-      'Peso Real': log.weight,
-      'Peso EWMA': emaSeries[origIndex],
-      'Projeção de Peso': null,
-    };
-  });
+    const dateIndexMap = new Map<string, number>();
+    orderedLogs.forEach((l, idx) => dateIndexMap.set(l.date, idx));
 
-  if (lastLogWithWeight && slopeKgPerDay !== 0) {
-    const projectionDays = 14;
-    const lastRealIndex = orderedLogs.findIndex((l) => l.date === lastLogWithWeight.date);
-    let lastProjected = emaSeries[lastRealIndex] ?? lastLogWithWeight.value;
+    const predictiveData: Array<{
+      data: string;
+      'Peso Real': number | null;
+      'Peso EWMA': number | null;
+      'Projeção de Peso': number | null;
+    }> = recentLogs.map((log) => {
+      const origIndex = dateIndexMap.get(log.date) ?? -1;
+      return {
+        data: formatDateShort(log.date),
+        'Peso Real': log.weight,
+        'Peso EWMA': origIndex >= 0 ? emaSeries[origIndex] : null,
+        'Projeção de Peso': null,
+      };
+    });
 
-    for (let day = 1; day <= projectionDays; day++) {
-      lastProjected = parseFloat((lastProjected + slopeKgPerDay).toFixed(2));
-      predictiveData.push({
-        data: `+${day}d`,
-        'Peso Real': null,
-        'Peso EWMA': null,
-        'Projeção de Peso': lastProjected,
-      });
+    if (lastLogWithWeight && slopeKgPerDay !== 0) {
+      const projectionDays = 14;
+      const lastRealIndex = dateIndexMap.get(lastLogWithWeight.date) ?? -1;
+      let lastProjected = (lastRealIndex >= 0 ? emaSeries[lastRealIndex] : null) ?? lastLogWithWeight.value;
+
+      for (let day = 1; day <= projectionDays; day++) {
+        lastProjected = parseFloat((lastProjected + slopeKgPerDay).toFixed(2));
+        predictiveData.push({
+          data: `+${day}d`,
+          'Peso Real': null,
+          'Peso EWMA': null,
+          'Projeção de Peso': lastProjected,
+        });
+      }
     }
-  }
 
-  // ── 2. Balanço Energético Acumulado ────────────────────────────────────────
-  const { deficitData, totalDeficit } = recentLogs.reduce<{
-    deficitData: Array<{
-      date: string;
-      'Déficit Diário': number;
-      'Acúmulo Termodinâmico': number;
-      isEstimated: boolean;
-      sourceLabel: string;
-      adherenceLabel: string | null;
-      estimatedRange: string | null;
-    }>;
-    totalDeficit: number;
-  }>(
-    (acc, log) => {
+    // ── 2. Balanço Energético Real (vs TDEE de Manutenção — AUD-P1-08) ───────
+    // Deriva o TDEE base de manutenção a partir da meta prescrita e taxa semanal configurada
+    // (meta = TDEE_base + rate*7700/7 => TDEE_base = meta - rate*7700/7).
+    const effectiveRate = normalizeWeeklyRateForGoal(settings.goal, settings.weeklyRate);
+    const plannedDailyDelta = Math.round((effectiveRate * ENERGY_PER_KG_MIXED) / 7);
+    const impliedBaseTdee = Math.max(1200, settings.currentCalorieTarget - plannedDailyDelta);
+
+    const { deficitData, totalDeficit } = recentLogs.reduce<{
+      deficitData: Array<{
+        date: string;
+        'Déficit Diário': number;
+        'Acúmulo Termodinâmico': number;
+        isEstimated: boolean;
+        sourceLabel: string;
+        adherenceLabel: string | null;
+        estimatedRange: string | null;
+      }>;
+      totalDeficit: number;
+    }>(
+      (acc, log) => {
+        const mode = normalizeLoggingMode(log.loggingMode);
+        const isEstimated = isEstimatedLoggingMode(mode);
+        const adherenceMeta = getAdherenceTierMeta(log.adherenceTier);
+        const exerciseBurn = Math.round(log.caloriesBurned ?? 0);
+        const estimatedDayTdee = impliedBaseTdee + exerciseBurn;
+        const deficit =
+          log.caloriesConsumed !== null ? Math.round(estimatedDayTdee - log.caloriesConsumed) : 0;
+        const nextTotal = acc.totalDeficit + deficit;
+        acc.deficitData.push({
+          date: formatDateShort(log.date),
+          'Déficit Diário': deficit,
+          'Acúmulo Termodinâmico': parseFloat(nextTotal.toFixed(0)),
+          isEstimated,
+          sourceLabel: LOGGING_MODE_META[mode].label,
+          adherenceLabel: adherenceMeta ? `${adherenceMeta.emoji} ${adherenceMeta.label}` : null,
+          estimatedRange:
+            log.retrospectiveCaloriesMin != null && log.retrospectiveCaloriesMax != null
+              ? `${log.retrospectiveCaloriesMin}–${log.retrospectiveCaloriesMax} kcal`
+              : null,
+        });
+        acc.totalDeficit = nextTotal;
+        return acc;
+      },
+      { deficitData: [], totalDeficit: 0 },
+    );
+
+    // Equivalente energético em massa (7700 kcal/kg unificado)
+    const estimatedMassDeltaKg = parseFloat((totalDeficit / ENERGY_PER_KG_MIXED).toFixed(2));
+
+    // ── 3. Radar de Recuperação (Últimos 7 dias — MAE diário sem falsos 100%) ─
+    const recoveryWindow = orderedLogs.slice(-7);
+    const sleepValues = recoveryWindow.map((l) => l.sleepHours).filter((v): v is number => v !== null);
+    const waterValues = recoveryWindow.map((l) => l.waterIntake).filter((v): v is number => v !== null);
+    const stressValues = recoveryWindow.map((l) => l.stressLevel).filter((v): v is number => v !== null);
+    const logsWithCalories7d = recoveryWindow.filter(
+      (l): l is Log & { caloriesConsumed: number } => l.caloriesConsumed !== null,
+    );
+
+    const sleepScore = sleepValues.length ? clampScore((average(sleepValues) / SLEEP_TARGET_H) * 100) : 50;
+    const waterScore = waterValues.length ? clampScore((average(waterValues) / WATER_TARGET_ML) * 100) : 50;
+    const stressScore = stressValues.length ? clampScore(100 - (average(stressValues) - 1) * 20) : 50;
+
+    let adherenceScore = 50;
+    if (logsWithCalories7d.length > 0) {
+      // Erro absoluto médio diário (impede que 1000 kcal + 3000 kcal gere falso 100% — AUD-P2-12)
+      const dailyErrors = logsWithCalories7d.map((l) => {
+        const dayTarget = Math.max(
+          1,
+          settings.currentCalorieTarget + Math.round((l.caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR),
+        );
+        return Math.abs(l.caloriesConsumed - dayTarget) / dayTarget;
+      });
+      adherenceScore = clampScore(100 - average(dailyErrors) * 100);
+    }
+
+    const recoveryScore = Math.round((sleepScore + waterScore + stressScore + adherenceScore) / 4);
+
+    const radarData = [
+      { subject: 'Sono', score: sleepScore },
+      { subject: 'Hidratação', score: waterScore },
+      { subject: 'Estresse', score: stressScore },
+      { subject: 'Aderência', score: adherenceScore },
+    ];
+
+    // ── 4. Macros Semanal (Calorias vs Proteína) ─────────────────────────────
+    const latestWeight = lastLogWithWeight?.value ?? 70;
+    const targetProtein = Math.round(latestWeight * UNIFIED_PROTEIN_TARGET_PER_KG);
+
+    const macrosData = recentLogs.map((log) => {
       const mode = normalizeLoggingMode(log.loggingMode);
       const isEstimated = isEstimatedLoggingMode(mode);
       const adherenceMeta = getAdherenceTierMeta(log.adherenceTier);
-      const exerciseBonus = Math.round((log.caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR);
-      const adjustedDayTarget = settings.currentCalorieTarget + exerciseBonus;
-      const deficit = log.caloriesConsumed !== null ? adjustedDayTarget - log.caloriesConsumed : 0;
-      const nextTotal = acc.totalDeficit + deficit;
-      acc.deficitData.push({
+      return {
         date: formatDateShort(log.date),
-        'Déficit Diário': deficit,
-        'Acúmulo Termodinâmico': parseFloat(nextTotal.toFixed(0)),
+        'Kcal Consumida': log.caloriesConsumed ?? 0,
+        'Proteína (g)': log.proteinConsumed ?? 0,
         isEstimated,
         sourceLabel: LOGGING_MODE_META[mode].label,
         adherenceLabel: adherenceMeta ? `${adherenceMeta.emoji} ${adherenceMeta.label}` : null,
@@ -170,106 +244,82 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
           log.retrospectiveCaloriesMin != null && log.retrospectiveCaloriesMax != null
             ? `${log.retrospectiveCaloriesMin}–${log.retrospectiveCaloriesMax} kcal`
             : null,
-      });
-      acc.totalDeficit = nextTotal;
-      return acc;
-    },
-    { deficitData: [], totalDeficit: 0 }
-  );
+      };
+    });
 
-  // Gordura estimada usa 6200 kcal/kg (tecido misto) em vez de 7700
-  const estimatedFatLossKg = parseFloat((totalDeficit / ENERGY_PER_KG_MIXED).toFixed(2));
-
-  // ── 3. Radar de Recuperação (Últimos 7 dias sempre) ────────────────────────
-  const recoveryWindow = orderedLogs.slice(-7);
-  const sleepValues = recoveryWindow.map((l) => l.sleepHours).filter((v): v is number => v !== null);
-  const waterValues = recoveryWindow.map((l) => l.waterIntake).filter((v): v is number => v !== null);
-  const stressValues = recoveryWindow.map((l) => l.stressLevel).filter((v): v is number => v !== null);
-  const logsWithCalories7d = recoveryWindow.filter((l): l is Log & { caloriesConsumed: number } => l.caloriesConsumed !== null);
-
-  const sleepScore = clampScore((average(sleepValues) / SLEEP_TARGET_H) * 100);
-  const waterScore = clampScore((average(waterValues) / WATER_TARGET_ML) * 100);
-  const stressScore = stressValues.length ? clampScore(100 - (average(stressValues) - 1) * 20) : 50;
-
-  let adherenceScore = 50;
-  if (logsWithCalories7d.length > 0) {
-    const avgConsumed7d = average(logsWithCalories7d.map((l) => l.caloriesConsumed));
-    const avgAdjustedTarget7d = average(
-      logsWithCalories7d.map(
-        (l) => settings.currentCalorieTarget + Math.round((l.caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR)
-      )
+    // ── 5. Tendência de Cintura ──────────────────────────────────────────────
+    const waistValues = orderedLogs.map((l) =>
+      typeof l.waistCircumference === 'number' ? l.waistCircumference : null,
     );
-    adherenceScore = clampScore(
-      100 - (Math.abs(avgConsumed7d - avgAdjustedTarget7d) / Math.max(1, avgAdjustedTarget7d)) * 100
-    );
-  }
+    const waistEma = calculateEMAForChart(waistValues, 5);
+    const waistData = recentLogs.map((log) => {
+      const origIndex = dateIndexMap.get(log.date) ?? -1;
+      return {
+        date: formatDateShort(log.date),
+        'Cintura Real': log.waistCircumference,
+        'Cintura Tendência': origIndex >= 0 ? waistEma[origIndex] : null,
+      };
+    });
+    const hasWaistData = waistValues.filter((v) => v !== null).length >= 3;
 
-  const recoveryScore = Math.round((sleepScore + waterScore + stressScore + adherenceScore) / 4);
+    // ── Variação de Peso KPI (7 dias reais por data) ─────────────────────────
+    const validWeights = orderedLogs.filter((l): l is Log & { weight: number } => typeof l.weight === 'number');
+    let weightChange7d: number | null = null;
+    if (validWeights.length >= 2) {
+      const lastW = validWeights[validWeights.length - 1];
+      const lastDateMs = new Date(`${lastW.date}T12:00:00Z`).getTime();
+      const targetPrevMs = lastDateMs - 7 * 86_400_000;
 
-  const radarData = [
-    { subject: 'Sono', score: sleepScore },
-    { subject: 'Hidratação', score: waterScore },
-    { subject: 'Estresse', score: stressScore },
-    { subject: 'Aderência', score: adherenceScore },
-  ];
+      let prevW = validWeights[0];
+      let minDiff = Math.abs(new Date(`${prevW.date}T12:00:00Z`).getTime() - targetPrevMs);
 
-  // ── 4. Macros Semanal (Calorias vs Proteína) ───────────────────────────────
-  const latestWeight = lastLogWithWeight?.value ?? 70;
-  const targetProtein = Math.round(latestWeight * PROTEIN_MIN_PER_KG);
-
-  const macrosData = recentLogs.map((log) => {
-    const mode = normalizeLoggingMode(log.loggingMode);
-    const isEstimated = isEstimatedLoggingMode(mode);
-    const adherenceMeta = getAdherenceTierMeta(log.adherenceTier);
-    return {
-      date: formatDateShort(log.date),
-      'Kcal Consumida': log.caloriesConsumed ?? 0,
-      'Proteína (g)': log.proteinConsumed ?? 0,
-      isEstimated,
-      sourceLabel: LOGGING_MODE_META[mode].label,
-      adherenceLabel: adherenceMeta ? `${adherenceMeta.emoji} ${adherenceMeta.label}` : null,
-      estimatedRange:
-        log.retrospectiveCaloriesMin != null && log.retrospectiveCaloriesMax != null
-          ? `${log.retrospectiveCaloriesMin}–${log.retrospectiveCaloriesMax} kcal`
-          : null,
-    };
-  });
-
-  // ── 5. Tendência de Cintura ────────────────────────────────────────────────
-  const waistValues = orderedLogs.map((l) => (typeof l.waistCircumference === 'number' ? l.waistCircumference : null));
-  const waistEma = calculateEMAForChart(waistValues, 5); // EMA mais rápida para cintura
-  const waistData = recentLogs.map((log) => {
-    const origIndex = orderedLogs.findIndex((l) => l.date === log.date);
-    return {
-      date: formatDateShort(log.date),
-      'Cintura Real': log.waistCircumference,
-      'Cintura Tendência': waistEma[origIndex],
-    };
-  });
-  const hasWaistData = waistValues.filter((v) => v !== null).length >= 3;
-
-  // ── Variação de Peso KPI (7 dias reais por data) ───────────────────────────
-  const validWeights = orderedLogs.filter((l): l is Log & { weight: number } => typeof l.weight === 'number');
-  let weightChange7d: number | null = null;
-  if (validWeights.length >= 2) {
-    const lastW = validWeights[validWeights.length - 1];
-    const lastDateMs = new Date(`${lastW.date}T12:00:00Z`).getTime();
-    const targetPrevMs = lastDateMs - 7 * 86_400_000;
-
-    let prevW = validWeights[0];
-    let minDiff = Math.abs(new Date(`${prevW.date}T12:00:00Z`).getTime() - targetPrevMs);
-
-    for (let i = 0; i < validWeights.length - 1; i++) {
-      const candidate = validWeights[i];
-      const diff = Math.abs(new Date(`${candidate.date}T12:00:00Z`).getTime() - targetPrevMs);
-      if (diff <= minDiff) {
-        minDiff = diff;
-        prevW = candidate;
+      for (let i = 0; i < validWeights.length - 1; i++) {
+        const candidate = validWeights[i];
+        const diff = Math.abs(new Date(`${candidate.date}T12:00:00Z`).getTime() - targetPrevMs);
+        if (diff <= minDiff) {
+          minDiff = diff;
+          prevW = candidate;
+        }
       }
+
+      weightChange7d = parseFloat((lastW.weight - prevW.weight).toFixed(1));
     }
 
-    weightChange7d = parseFloat((lastW.weight - prevW.weight).toFixed(1));
-  }
+    return {
+      predictiveData,
+      deficitData,
+      estimatedMassDeltaKg,
+      recoveryScore,
+      radarData,
+      targetProtein,
+      macrosData,
+      waistData,
+      hasWaistData,
+      weightChange7d,
+    };
+  }, [logs, settings.currentCalorieTarget, settings.goal, settings.weeklyRate, timeWindow]);
+
+  const {
+    predictiveData,
+    deficitData,
+    estimatedMassDeltaKg,
+    recoveryScore,
+    radarData,
+    targetProtein,
+    macrosData,
+    waistData,
+    hasWaistData,
+    weightChange7d,
+  } = computed;
+
+  const isWeightFavorable =
+    weightChange7d === null
+      ? true
+      : settings.goal === 'gain'
+        ? weightChange7d >= 0
+        : settings.goal === 'maintenance'
+          ? Math.abs(weightChange7d) <= 0.4
+          : weightChange7d <= 0;
 
   return (
     <div className="space-y-6">
@@ -289,41 +339,43 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
               <Flame className="h-5 w-5" />
             </div>
           </div>
-          <p className="mt-3 text-xs text-slate-500 font-medium">Motor adaptativo ativo (+65% treino)</p>
+          <p className="mt-3 text-xs text-slate-400 font-medium">Motor adaptativo ativo (+65% treino)</p>
         </div>
 
-        {/* Card 2: Peso 7d */}
-        <div className={`glass-card p-5 group ${weightChange7d !== null && weightChange7d <= 0 ? 'hover:border-sky-500/40' : 'hover:border-rose-500/40'}`}>
+        {/* Card 2: Peso 7d (cores adaptadas ao objetivo loss / maintenance / gain) */}
+        <div className={`glass-card p-5 group ${isWeightFavorable ? 'hover:border-sky-500/40' : 'hover:border-rose-500/40'}`}>
           <div className="flex justify-between items-start">
             <div>
               <p className="text-[10px] uppercase text-slate-400 tracking-widest font-semibold">Peso (Últ. 7 dias)</p>
-              <p className={`mt-2 text-3xl font-black drop-shadow-[0_0_8px_rgba(56,189,248,0.3)] ${weightChange7d !== null && weightChange7d <= 0 ? 'text-sky-400' : 'text-rose-400'}`}>
+              <p className={`mt-2 text-3xl font-black drop-shadow-[0_0_8px_rgba(56,189,248,0.3)] ${isWeightFavorable ? 'text-sky-400' : 'text-rose-400'}`}>
                 {weightChange7d !== null ? `${weightChange7d > 0 ? '+' : ''}${weightChange7d} kg` : '—'}
               </p>
             </div>
-            <div className={`p-2.5 rounded-xl group-hover:scale-110 transition-transform ${weightChange7d !== null && weightChange7d <= 0 ? 'bg-sky-500/10 text-sky-400' : 'bg-rose-500/10 text-rose-400'}`}>
+            <div className={`p-2.5 rounded-xl group-hover:scale-110 transition-transform ${isWeightFavorable ? 'bg-sky-500/10 text-sky-400' : 'bg-rose-500/10 text-rose-400'}`}>
               {weightChange7d !== null && weightChange7d > 0 ? <TrendingUp className="h-5 w-5" /> : <TrendingDown className="h-5 w-5" />}
             </div>
           </div>
-          <p className="mt-3 text-xs text-slate-500 font-medium">
+          <p className="mt-3 text-xs text-slate-400 font-medium">
             Meta: {settings.weeklyRate > 0 ? '+' : ''}{settings.weeklyRate} kg/sem
           </p>
         </div>
 
-        {/* Card 3: Gordura */}
+        {/* Card 3: Balanço Energético Real vs TDEE */}
         <div className="glass-card p-5 group hover:border-violet-500/40">
           <div className="flex justify-between items-start">
             <div>
-              <p className="text-[10px] uppercase text-slate-400 tracking-widest font-semibold">Gordura Oxidada</p>
+              <p className="text-[10px] uppercase text-slate-400 tracking-widest font-semibold">
+                {settings.goal === 'gain' ? 'Balanço de Massa' : 'Balanço Energético'}
+              </p>
               <p className="mt-2 text-3xl font-black text-violet-400 drop-shadow-[0_0_8px_rgba(167,139,250,0.3)]">
-                {estimatedFatLossKg > 0 ? `-${estimatedFatLossKg}` : `+${Math.abs(estimatedFatLossKg)}`} kg
+                {estimatedMassDeltaKg > 0 ? `-${estimatedMassDeltaKg}` : `+${Math.abs(estimatedMassDeltaKg)}`} kg
               </p>
             </div>
             <div className="p-2.5 rounded-xl bg-violet-500/10 text-violet-400 group-hover:scale-110 transition-transform">
               <Droplets className="h-5 w-5" />
             </div>
           </div>
-          <p className="mt-3 text-xs text-slate-500 font-medium">Est. via balanço ({timeWindow}d)</p>
+          <p className="mt-3 text-xs text-slate-400 font-medium">Est. vs TDEE ({timeWindow}d · 7700 kcal/kg)</p>
         </div>
 
         {/* Card 4: Recovery */}
@@ -339,7 +391,7 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
               <Heart className="h-5 w-5" />
             </div>
           </div>
-          <p className="mt-3 text-xs text-slate-500 font-medium">Sono / Água / Estresse / Dieta</p>
+          <p className="mt-3 text-xs text-slate-400 font-medium">Sono / Água / Estresse / Dieta</p>
         </div>
       </div>
 
@@ -496,4 +548,6 @@ export default function MetabolicCharts({ logs, settings }: MetabolicChartsProps
 
     </div>
   );
-}
+});
+
+export default MetabolicCharts;

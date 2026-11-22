@@ -2,12 +2,20 @@ import { NextRequest, NextResponse } from 'next/server';
 import { extractNutritionFromImage } from '@/lib/ai/nutritionOcr';
 import { requireApiAuth } from '@/lib/auth';
 import { imageAiPostSchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
+import { checkRateLimit } from '@/lib/rateLimit';
 
 export const maxDuration = 60;
 
 export async function POST(request: NextRequest) {
   const authError = requireApiAuth(request);
   if (authError) return authError;
+
+  const rateLimited = checkRateLimit(request, {
+    scope: 'ai:nutrition-ocr',
+    maxRequests: 15,
+    windowMs: 10 * 60 * 1000,
+  });
+  if (rateLimited) return rateLimited;
 
   const json = await parseJsonBody(request);
   if (!json.ok) return json.response;

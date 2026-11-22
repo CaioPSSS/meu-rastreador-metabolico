@@ -1,14 +1,16 @@
 'use client';
 
 import { FormEvent, useEffect, useMemo, useState } from 'react';
-import { Bell, Flame, Zap, LogOut } from 'lucide-react';
+import dynamic from 'next/dynamic';
+import { Bell, Flame, Zap, LogOut, Sliders, RefreshCw } from 'lucide-react';
 import OnboardingForm from './OnboardingForm';
 import DailyEntryForm from './DailyEntryForm';
-import MetabolicCharts from './MetabolicCharts';
 import RecentHistoryTable from './RecentHistoryTable';
 import MealTracker, { MealTotals } from './meals/MealTracker';
 import ModalPortal from './ModalPortal';
 import AiReportViewer from './AiReportViewer';
+import SettingsPhaseModal from './SettingsPhaseModal';
+import ReportsArchiveModal from './ReportsArchiveModal';
 import CatchUpBanner from './retrospective/CatchUpBanner';
 import RetrospectiveLogModal from './retrospective/RetrospectiveLogModal';
 import BatchRetrospectiveModal from './retrospective/BatchRetrospectiveModal';
@@ -22,6 +24,20 @@ import {
   normalizeAdherenceScaleConfig,
   normalizeLoggingMode,
 } from '@/lib/retrospectiveConfig';
+
+const MetabolicCharts = dynamic(() => import('./MetabolicCharts'), {
+  ssr: false,
+  loading: () => (
+    <div className="space-y-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+        {[1, 2, 3, 4].map((i) => (
+          <div key={i} className="h-28 rounded-3xl animate-shimmer" />
+        ))}
+      </div>
+      <div className="h-80 rounded-3xl animate-shimmer" />
+    </div>
+  ),
+});
 
 interface DashboardClientProps {
   initialSettings: Settings | null;
@@ -265,7 +281,10 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
   const [isEditing, setIsEditing] = useState(false);
   const [unreadReport, setUnreadReport] = useState<AiReportSummary | null>(null);
   const [showModal, setShowModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showReportsArchive, setShowReportsArchive] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [isSavingForm, setIsSavingForm] = useState(false);
 
   // Estados do Sistema Retrospectivo & Retomada (Catch-up)
   const [retrospectiveDate, setRetrospectiveDate] = useState<string | null>(null);
@@ -390,13 +409,28 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
   // ── Handlers ──────────────────────────────────────────────────────────────
   const handleSetupSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isSavingForm) return;
+    setIsSavingForm(true);
     setClientMessage({ type: '', text: '' });
-    await fetch('/api/setup', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(setupForm),
-    });
-    await refresh();
+    try {
+      const res = await fetch('/api/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(setupForm),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Falha ao salvar configuração inicial.');
+      }
+      await refresh();
+    } catch (err) {
+      setClientMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Erro ao salvar configuração inicial.',
+      });
+    } finally {
+      setIsSavingForm(false);
+    }
   };
 
   const resetLogForm = () => {
@@ -411,7 +445,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
       date: log.date,
       weight: log.weight?.toString() || '',
       caloriesBurned: log.caloriesBurned?.toString() || '',
-      trainingType: log.trainingType === 'Livre' ? 'Descanso' : log.trainingType,
+      trainingType: log.trainingType || 'Descanso',
       sleepHours: log.sleepHours?.toString() || '',
       waterIntake: log.waterIntake?.toString() || '',
       stressLevel: log.stressLevel?.toString() || '3',
@@ -420,21 +454,29 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
     });
     setIsEditing(true);
     setClientMessage({ type: 'info', text: `Modo de edição ativado para ${log.date}.` });
+    const formEl = document.getElementById('daily-entry-form');
+    if (formEl) {
+      formEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   };
 
   const handleLogSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (isSavingForm) return;
+    setIsSavingForm(true);
     setClientMessage({ type: '', text: '' });
 
     try {
       await addLog(logForm);
       setClientMessage({
         type: 'success',
-        text: isEditing ? 'Registro atualizado com sucesso.' : 'Dados computados com sucesso! O algoritmo recalculou seu progresso.',
+        text: isEditing ? 'Registro atualizado com sucesso.' : 'Dados salvos com sucesso!',
       });
       setIsEditing(false);
     } catch {
       setClientMessage({ type: 'error', text: 'Falha ao salvar o registro. Verifique a conexão e tente novamente.' });
+    } finally {
+      setIsSavingForm(false);
     }
   };
 
@@ -465,8 +507,15 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
 
   if (error) {
     return (
-      <div className="flex items-center justify-center min-h-screen text-xl text-rose-400">
-        {error}
+      <div className="flex flex-col items-center justify-center min-h-screen gap-4 px-4 text-center">
+        <p className="text-lg font-semibold text-rose-400">{error}</p>
+        <button
+          type="button"
+          onClick={() => void refresh()}
+          className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-semibold flex items-center gap-2 transition"
+        >
+          <RefreshCw className="h-4 w-4" /> Tentar novamente
+        </button>
       </div>
     );
   }
@@ -493,8 +542,8 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
             <h1 className="text-3xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 via-emerald-400 to-cyan-400">
               Metabolic Tracker
             </h1>
-            <p className="text-slate-500 text-xs mt-0.5 tracking-wide">
-              Motor híbrido adaptativo — sincronizado com Vercel
+            <p className="text-slate-400 text-xs mt-0.5 tracking-wide">
+              Motor híbrido adaptativo · Controle metabólico diário
             </p>
           </div>
 
@@ -502,18 +551,35 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
             <StreakBadge streak={streak} />
             <RecalcBadge daysToRecalc={daysToRecalc} />
 
-            {/* Sino de relatório */}
+            {/* Sino de relatório (abre não lido ou arquivo completo de relatórios IA) */}
             <button
               type="button"
-              onClick={() => unreadReport !== null && setShowModal(true)}
+              onClick={() => {
+                if (unreadReport !== null) {
+                  setShowModal(true);
+                } else {
+                  setShowReportsArchive(true);
+                }
+              }}
               className="relative rounded-full border border-slate-700/70 bg-slate-900/70 p-2.5 text-slate-200 transition-all hover:border-cyan-400 hover:text-cyan-300 hover:scale-105"
-              aria-label="Abrir relatório clínico"
-              title="Relatório clínico semanal"
+              aria-label={unreadReport ? 'Abrir relatório semanal não lido' : 'Abrir arquivo de relatórios semanais'}
+              title={unreadReport ? 'Novo relatório clínico semanal' : 'Histórico de relatórios semanais IA'}
             >
               <Bell className={`h-5 w-5 ${unreadReport ? 'animate-soft-pulse' : ''}`} />
               {unreadReport && (
                 <span className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full bg-rose-500 animate-soft-pulse" />
               )}
+            </button>
+
+            {/* Configurações, Fases, Check-in IA & Exportação */}
+            <button
+              type="button"
+              onClick={() => setShowSettingsModal(true)}
+              className="rounded-full border border-slate-700/70 bg-slate-900/70 p-2.5 text-slate-200 transition-all hover:border-indigo-400 hover:text-indigo-300 hover:scale-105"
+              aria-label="Configurações, fases metabólicas e exportação"
+              title="Perfil, Fase, Check-in IA & Exportar"
+            >
+              <Sliders className="h-5 w-5" />
             </button>
 
             {/* Meta calórica */}
@@ -566,23 +632,44 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
         />
       )}
 
-      {/* ── Modal de Relatório ──────────────────────────────────────────────── */}
-      <ModalPortal isOpen={showModal && unreadReport !== null}>
-        <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 px-4 py-8 backdrop-blur-sm">
+      {/* ── Modal de Relatório Não Lido ─────────────────────────────────────── */}
+      <ModalPortal
+        isOpen={showModal && unreadReport !== null}
+        onClose={() => setShowModal(false)}
+        ariaLabel="Relatório clínico semanal"
+      >
+        <div
+          className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 px-4 py-8 backdrop-blur-sm"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowModal(false);
+          }}
+        >
           <div className="w-full max-w-3xl rounded-3xl border border-slate-700 bg-slate-900 p-6 shadow-2xl my-auto">
             <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
               <div>
                 <p className="text-xs uppercase tracking-[0.3em] text-cyan-300">Análise Clínica Semanal</p>
                 <h2 className="mt-2 text-xl font-semibold text-slate-100">Relatório de recuperação e performance</h2>
               </div>
-              <button
-                type="button"
-                onClick={handleCloseReport}
-                disabled={isSubmitting}
-                className="rounded-full border border-cyan-500/40 bg-cyan-500/10 px-4 py-2 text-sm font-semibold text-cyan-300 transition hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                Ciente. Fechar e Arquivar.
-              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowModal(false);
+                    setShowReportsArchive(true);
+                  }}
+                  className="rounded-full border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-xs font-semibold text-slate-200 transition hover:bg-slate-700"
+                >
+                  Ver Arquivo
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCloseReport}
+                  disabled={isSubmitting}
+                  className="rounded-full border border-cyan-500/40 bg-cyan-500/10 px-4 py-2 text-sm font-semibold text-cyan-300 transition hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  Ciente. Fechar e Arquivar.
+                </button>
+              </div>
             </div>
             <div className="mt-5 max-h-[70vh] overflow-y-auto rounded-2xl border border-slate-800 bg-slate-950/70 p-4 sm:p-5">
               <AiReportViewer content={unreadReport?.content} />
@@ -590,6 +677,30 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
           </div>
         </div>
       </ModalPortal>
+
+      {/* ── Modal de Arquivo de Relatórios Semanais IA ──────────────────────── */}
+      {showReportsArchive && (
+        <ReportsArchiveModal
+          isOpen={true}
+          onClose={() => setShowReportsArchive(false)}
+          onReportRead={(id) => {
+            if (unreadReport?.id === id) {
+              setUnreadReport(null);
+            }
+          }}
+        />
+      )}
+
+      {/* ── Modal de Configurações, Fases, Check-in IA & Exportação ─────────── */}
+      {showSettingsModal && (
+        <SettingsPhaseModal
+          key={`${settings.goal}-${settings.currentCalorieTarget}`}
+          isOpen={true}
+          onClose={() => setShowSettingsModal(false)}
+          settings={settings}
+          onUpdated={refresh}
+        />
+      )}
 
       {/* ── Modais de Registro Retrospectivo ────────────────────────────────── */}
       {retrospectiveDate && (
@@ -680,6 +791,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
       {/* ── Tabela de Histórico ─────────────────────────────────────────────── */}
       <RecentHistoryTable
         logs={logs}
+        goal={settings.goal}
         onEditLog={handleEditLog}
         onOpenRetrospective={(date) => {
           handleDateChange(date);

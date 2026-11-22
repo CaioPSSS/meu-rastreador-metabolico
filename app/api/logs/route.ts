@@ -12,7 +12,7 @@ export async function GET(request: NextRequest) {
   try {
     const logs = await prisma.dailyLog.findMany({
       orderBy: { date: 'desc' },
-      take: 30,
+      take: 90,
     });
 
     const settings = await prisma.userSettings.findMany();

@@ -66,6 +66,7 @@ function CollapsibleSection({
     <div className="border border-slate-700/50 rounded-xl overflow-hidden">
       <button
         type="button"
+        aria-expanded={open}
         onClick={onToggle}
         className="w-full flex items-center justify-between px-4 py-3 bg-slate-800/60 hover:bg-slate-700/40 transition-colors text-sm font-medium text-slate-300"
       >
@@ -74,8 +75,10 @@ function CollapsibleSection({
           className={`h-4 w-4 text-slate-400 transition-transform duration-300 ${open ? 'rotate-180' : ''}`}
         />
       </button>
-      <div className={`collapse-section ${open ? 'open' : 'closed'}`}>
-        <div className="px-4 py-3 space-y-4 bg-slate-900/30">{children}</div>
+      <div className={`collapse-section ${open ? 'open' : 'closed'}`} aria-hidden={!open}>
+        <div>
+          {open && <div className="px-4 py-3 space-y-4 bg-slate-900/30">{children}</div>}
+        </div>
       </div>
     </div>
   );
@@ -95,15 +98,6 @@ export default function DailyEntryForm({
   const [showHealth, setShowHealth] = useState(false);
   const [showMental, setShowMental] = useState(false);
 
-  // Completude dos campos primários
-  const primaryFields = [
-    logForm.weight,
-    logForm.trainingType !== 'Descanso' ? 'ok' : logForm.trainingType,
-    logForm.date,
-  ];
-  const filledCount = primaryFields.filter(Boolean).length;
-  const totalPrimary = primaryFields.length;
-
   const selectedDayLog = logs.find((l) => l.date === logForm.date);
   const selectedDayMode = normalizeLoggingMode(selectedDayLog?.loggingMode);
   const isDayEstimated = Boolean(selectedDayLog && isEstimatedLoggingMode(selectedDayMode));
@@ -114,6 +108,17 @@ export default function DailyEntryForm({
   const displayProtein = isDayEstimated
     ? (selectedDayLog?.proteinConsumed ?? mealTotals?.protein ?? 0)
     : (mealTotals?.protein ?? selectedDayLog?.proteinConsumed ?? 0);
+
+  // Completude real: peso, nutrição registrada (exata ou retrospectiva) e sono/hidratação
+  const primaryFields = [
+    Boolean(logForm.weight),
+    selectedDayLog?.caloriesConsumed !== null && selectedDayLog?.caloriesConsumed !== undefined
+      ? true
+      : (mealTotals?.calories ?? 0) > 0,
+    Boolean(logForm.sleepHours || logForm.waterIntake || logForm.caloriesBurned),
+  ];
+  const filledCount = primaryFields.filter(Boolean).length;
+  const totalPrimary = primaryFields.length;
 
   // Indicador informativo (não bloqueante) de dias de fuga mais intensa nos últimos 7 dias
   const heavyOffDietDays7d = (() => {
@@ -128,7 +133,7 @@ export default function DailyEntryForm({
   })();
 
   return (
-    <section className="glass-card p-5 space-y-5 h-fit">
+    <section id="daily-entry-form" className="glass-card p-5 space-y-5 h-fit">
 
       {/* Cabeçalho do formulário */}
       <div className="flex items-center justify-between">
@@ -141,11 +146,11 @@ export default function DailyEntryForm({
           )}
         </h2>
         {/* Indicador de completude */}
-        <div className="flex items-center gap-1" title={`${filledCount}/${totalPrimary} campos primários`}>
+        <div className="flex items-center gap-1" title={`${filledCount}/${totalPrimary} pilares preenchidos`}>
           {Array.from({ length: totalPrimary }).map((_, i) => (
             i < filledCount
               ? <CheckCircle2 key={i} className="h-3.5 w-3.5 text-emerald-400" />
-              : <Circle key={i} className="h-3.5 w-3.5 text-slate-600" />
+              : <Circle key={i} className="h-3.5 w-3.5 text-slate-500" />
           ))}
         </div>
       </div>
@@ -153,6 +158,7 @@ export default function DailyEntryForm({
       {/* Feedback de submissão */}
       {clientMessage.text && (
         <div
+          role="status"
           className={`px-4 py-3 rounded-xl text-sm font-medium border animate-fade-in-up ${
             clientMessage.type === 'error'
               ? 'bg-rose-500/10 text-rose-300 border-rose-500/20'
@@ -179,12 +185,13 @@ export default function DailyEntryForm({
 
         {/* ── Grupo 1: Métricas Primárias (sempre visível) ──────────────────── */}
         <div className="space-y-4">
-          <p className="text-xs uppercase text-slate-500 tracking-wider font-semibold">Métricas Primárias</p>
+          <p className="text-xs uppercase text-slate-400 tracking-wider font-semibold">Métricas Primárias</p>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className={LABEL_CLASS}>Data de Referência</label>
+              <label htmlFor="daily-date" className={LABEL_CLASS}>Data de Referência</label>
               <input
+                id="daily-date"
                 type="date"
                 className={INPUT_CLASS}
                 value={logForm.date}
@@ -192,10 +199,11 @@ export default function DailyEntryForm({
               />
             </div>
             <div>
-              <label className={LABEL_CLASS}>
-                Peso <span className="text-slate-600 normal-case">(kg)</span>
+              <label htmlFor="daily-weight" className={LABEL_CLASS}>
+                Peso <span className="text-slate-400 normal-case">(kg)</span>
               </label>
               <input
+                id="daily-weight"
                 type="number"
                 step="0.1"
                 min="20"
@@ -241,20 +249,20 @@ export default function DailyEntryForm({
                 </span>
               </div>
               <div className="bg-slate-900/80 rounded-lg p-2 border border-slate-800/80">
-                <span className="text-[10px] uppercase text-slate-500 block">Carbo</span>
+                <span className="text-[10px] uppercase text-slate-400 block">Carbo</span>
                 <span className="text-sm font-bold text-amber-400">
-                  {mealTotals?.carbs ?? 0}g
+                  {mealTotals?.carbs ?? selectedDayLog?.carbsConsumed ?? 0}g
                 </span>
               </div>
               <div className="bg-slate-900/80 rounded-lg p-2 border border-slate-800/80">
-                <span className="text-[10px] uppercase text-slate-500 block">Gordura</span>
+                <span className="text-[10px] uppercase text-slate-400 block">Gordura</span>
                 <span className="text-sm font-bold text-rose-400">
-                  {mealTotals?.fat ?? 0}g
+                  {mealTotals?.fat ?? selectedDayLog?.fatConsumed ?? 0}g
                 </span>
               </div>
             </div>
 
-            <p className="text-[11px] text-slate-500 pt-0.5">
+            <p className="text-[11px] text-slate-400 pt-0.5">
               {isDayEstimated
                 ? 'Valor estimado via Registro Retrospectivo (ponderado no motor adaptativo).'
                 : 'Calculado automaticamente a partir das refeições cadastradas.'}
@@ -263,7 +271,7 @@ export default function DailyEntryForm({
 
           {/* Tipo de treino como pill buttons (desacoplado da alimentação) */}
           <div>
-            <label className={LABEL_CLASS}>Treino do Dia</label>
+            <span className={LABEL_CLASS}>Treino do Dia</span>
             <div className="flex flex-wrap gap-2">
               {TRAINING_OPTIONS.map((opt) => {
                 const isActive = logForm.trainingType === opt.value;
@@ -272,6 +280,7 @@ export default function DailyEntryForm({
                   <button
                     key={opt.value}
                     type="button"
+                    aria-pressed={isActive}
                     onClick={() => setLogForm({ ...logForm, trainingType: opt.value })}
                     className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-all duration-200 ${
                       isActive ? PILL_ACTIVE[color] : PILL_COLORS[color]
@@ -286,7 +295,7 @@ export default function DailyEntryForm({
             {/* Aviso informativo (não bloqueante) de fugas na semana */}
             {heavyOffDietDays7d >= 2 && (
               <div className="mt-2 text-xs px-3 py-1.5 rounded-lg border bg-amber-500/10 border-amber-500/25 text-amber-200">
-                ℹ️ {heavyOffDietDays7d} dias de fuga mais intensa registrados nos últimos 7 dias (indicador informativo — registro liberado).
+                ℹ️ {heavyOffDietDays7d} dias fora do plano registrados nos últimos 7 dias (indicador informativo — registro liberado).
               </div>
             )}
           </div>
@@ -300,8 +309,9 @@ export default function DailyEntryForm({
         >
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className={LABEL_CLASS}>Sono (h)</label>
+              <label htmlFor="daily-sleep" className={LABEL_CLASS}>Sono (h)</label>
               <input
+                id="daily-sleep"
                 type="number"
                 step="0.5"
                 min="0"
@@ -313,8 +323,9 @@ export default function DailyEntryForm({
               />
             </div>
             <div>
-              <label className={LABEL_CLASS}>Água (ml)</label>
+              <label htmlFor="daily-water" className={LABEL_CLASS}>Água (ml)</label>
               <input
+                id="daily-water"
                 type="number"
                 min="0"
                 max="10000"
@@ -329,8 +340,9 @@ export default function DailyEntryForm({
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className={LABEL_CLASS}>Cintura (cm)</label>
+              <label htmlFor="daily-waist" className={LABEL_CLASS}>Cintura (cm)</label>
               <input
+                id="daily-waist"
                 type="number"
                 step="0.5"
                 min="40"
@@ -342,13 +354,14 @@ export default function DailyEntryForm({
               />
             </div>
             <div>
-              <label className={LABEL_CLASS}>
-                Gasto Exercício <span className="text-slate-600 normal-case">(kcal)</span>
+              <label htmlFor="daily-exercise" className={LABEL_CLASS}>
+                Gasto Exercício <span className="text-slate-400 normal-case">(kcal)</span>
               </label>
               <input
+                id="daily-exercise"
                 type="number"
                 min="0"
-                max="3000"
+                max="10000"
                 placeholder="ex: 350"
                 className={INPUT_CLASS}
                 value={logForm.caloriesBurned}

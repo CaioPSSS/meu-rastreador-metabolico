@@ -133,8 +133,13 @@ export default function BatchRetrospectiveModal({
   };
 
   return (
-    <ModalPortal isOpen={isOpen}>
-      <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 px-4 py-6 backdrop-blur-sm">
+    <ModalPortal isOpen={isOpen} onClose={onClose} ariaLabel="Retomada Rápida de Registros">
+      <div
+        className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 px-4 py-6 backdrop-blur-sm"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+      >
         <div className="w-full max-w-3xl rounded-3xl border border-slate-700/80 bg-slate-900 p-5 sm:p-6 shadow-2xl my-auto space-y-5">
           {/* Header */}
           <div className="flex items-start justify-between gap-3">

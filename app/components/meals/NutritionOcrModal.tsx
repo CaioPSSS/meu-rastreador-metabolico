@@ -121,6 +121,7 @@ export default function NutritionOcrModal({
       };
 
       onFoodExtracted(foodItem);
+      resetCapture();
       onClose();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erro ao salvar alimento.');
@@ -137,9 +138,19 @@ export default function NutritionOcrModal({
     if (galleryInputRef.current) galleryInputRef.current.value = '';
   };
 
+  const handleClose = () => {
+    resetCapture();
+    onClose();
+  };
+
   return (
-    <ModalPortal isOpen={isOpen}>
-      <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-md">
+    <ModalPortal isOpen={isOpen} onClose={handleClose} ariaLabel="OCR de Tabela Nutricional por IA">
+      <div
+        className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 p-4 backdrop-blur-md"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) handleClose();
+        }}
+      >
         <div className="w-full max-w-xl bg-slate-900 border border-slate-700/80 rounded-3xl p-6 shadow-2xl space-y-5 max-h-[90vh] overflow-y-auto my-auto">
           {/* Header */}
           <div className="flex items-center justify-between">
@@ -149,7 +160,8 @@ export default function NutritionOcrModal({
             </div>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleClose}
+              aria-label="Fechar OCR"
               className="p-1 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition"
             >
               <X className="h-5 w-5" />

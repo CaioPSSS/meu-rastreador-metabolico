@@ -94,7 +94,7 @@ export default function LoginPage() {
 
         <div className="pt-2 border-t border-slate-800/70 flex items-center justify-center gap-1.5 text-[11px] text-slate-500">
           <ShieldCheck className="h-3.5 w-3.5 text-emerald-400/80" />
-          <span>Sessão criptografada ativa por 30 dias neste dispositivo</span>
+          <span>Sessão autenticada e assinada ativa por 30 dias neste dispositivo</span>
         </div>
       </div>
     </main>

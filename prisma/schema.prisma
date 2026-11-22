@@ -1,57 +1,86 @@
 datasource db {
-      provider  = "postgresql"
-        url       = env("POSTGRES_PRISMA_URL") // URL padrão fornecida pelo Vercel Postgres
-          directUrl = env("POSTGRES_URL_NON_POOLING")
+  provider  = "postgresql"
+  url       = env("POSTGRES_PRISMA_URL") // URL padrão fornecida pelo Vercel Postgres
+  directUrl = env("POSTGRES_URL_NON_POOLING")
 }
 
 generator client {
-      provider = "prisma-client-js"
+  provider = "prisma-client-js"
 }
 
 model UserSettings {
-      id                   String   @id @default("singleton")
-        age                  Int
-          height               Float    // em cm
-            gender               String   // "M" ou "F"
-              activityLevel        Float    // Fator multiplicador (ex: 1.375)
-                goal                 String   // "loss" (perder), "maintenance" (manter), "gain" (ganhar)
-                  weeklyRate           Float    // Kg por semana (ex: -0.5 para perder 500g)
-                    currentCalorieTarget Int
-                    previousCalorieTarget Int?     // Meta anterior (para auditoria de mudanças)
-      lastRecalcAt         DateTime? // Quando a meta calórica foi ajustada pela última vez
-        recalcReason         String?   // Motivo do ajuste (ex: "weekly_cycle", "ai_decision", "initial")
-        adherenceScaleConfig Json?     // Calibração personalizada dos % da escala qualitativa e fatores de proteína
-          createdAt            DateTime @default(now())
-            updatedAt            DateTime @updatedAt
+  id                    String    @id @default("singleton")
+  age                   Int
+  height                Float     // em cm
+  gender                String    // "M" ou "F"
+  activityLevel         Float     // Fator multiplicador (ex: 1.375)
+  goal                  String    // "loss" (perder), "maintenance" (manter), "gain" (ganhar)
+  weeklyRate            Float     // Kg por semana (ex: -0.5 para perder 500g)
+  currentCalorieTarget  Int
+  previousCalorieTarget Int?      // Meta anterior (para auditoria de mudanças)
+  lastRecalcAt          DateTime? // Quando a meta calórica foi ajustada pela última vez
+  recalcReason          String?   // Motivo do ajuste (ex: "weekly_cycle", "ai_decision", "initial", "phase_change")
+  adherenceScaleConfig  Json?     // Calibração personalizada dos % da escala qualitativa e fatores de proteína
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+}
+
+model TargetHistory {
+  id             String   @id @default(cuid())
+  previousTarget Int?
+  newTarget      Int
+  delta          Int
+  reason         String   // "initial" | "ai_decision" | "manual_override" | "phase_change"
+  goal           String
+  weeklyRate     Float
+  reasoning      String?  @db.Text
+  createdAt      DateTime @default(now())
+
+  @@index([createdAt(sort: Desc)])
 }
 
 model DailyLog {
-      date             String   @id // Formato ISO "YYYY-MM-DD" (evita problemas de timezone)
-        weight           Float?   // Peso em kg (opcional)
-          caloriesConsumed Int?     // Calorias ingeridas totais (exatas ou estimadas)
-            caloriesBurned   Int?     // Calorias gastas com exercícios (opcional)
-              trainingType     String   // "Descanso", "Musculação", "Corrida", "Híbrido", ("Livre" legado)
-                sleepHours       Float?   // Horas de sono reportadas
-                  waterIntake      Int?     // Água ingerida em ml
-                    stressLevel      Int?     // Nível subjetivo de estresse 1-5
-                      mood             String?  // Humor diário
-                      proteinConsumed Int?     // Proteína consumida total em gramas
-                      waistCircumference Float? // Circunferência da cintura em cm
+  date               String   @id // Formato ISO "YYYY-MM-DD" (evita problemas de timezone)
+  weight             Float?   // Peso em kg (opcional)
+  caloriesConsumed   Int?     // Calorias ingeridas totais (exatas ou estimadas)
+  caloriesBurned     Int?     // Calorias gastas com exercícios (opcional)
+  trainingType       String   // "Descanso", "Musculação", "Corrida", "Híbrido", ("Livre" legado)
+  sleepHours         Float?   // Horas de sono reportadas
+  waterIntake        Int?     // Água ingerida em ml
+  stressLevel        Int?     // Nível subjetivo de estresse 1-5
+  mood               String?  // Humor diário
+  proteinConsumed    Int?     // Proteína consumida total em gramas
+  carbsConsumed      Int?     // Carboidratos consumidos totais em gramas
+  fatConsumed        Int?     // Gorduras consumidas totais em gramas
+  waistCircumference Float?   // Circunferência da cintura em cm
 
   // Metadados de Registro Retrospectivo & Confiabilidade
-  loggingMode              String   @default("tracked") // "tracked" | "partial_completed" | "retrospective_recall" | "retrospective_scale" | "untracked"
-  adherenceTier            String?  // "below" | "on_target" | "minor_deviation" | "off_diet" | "binge"
-  proteinTier              String?  // "low" | "normal" | "high"
-  retrospectiveCalories    Int?     // Parcela estimada retrospectivamente (em parcial = apenas o restante)
-  retrospectiveProtein     Int?     // Proteína estimada retrospectivamente
-  retrospectiveCaloriesMin Int?     // Limite inferior da faixa de incerteza (kcal)
-  retrospectiveCaloriesMax Int?     // Limite superior da faixa de incerteza (kcal)
-  recallText               String?  @db.Text // Relato em linguagem natural (recordatório alimentar)
-  recallBreakdown          Json?    // Itens/blocos estruturados estimados pela IA
+  loggingMode              String  @default("tracked") // "tracked" | "vision_estimated" | "partial_completed" | "retrospective_recall" | "retrospective_scale" | "untracked"
+  adherenceTier            String? // "below" | "on_target" | "minor_deviation" | "off_diet" | "binge"
+  proteinTier              String? // "low" | "normal" | "high"
+  retrospectiveCalories    Int?    // Parcela estimada retrospectivamente (em parcial = apenas o restante)
+  retrospectiveProtein     Int?    // Proteína estimada retrospectivamente
+  retrospectiveCaloriesMin Int?    // Limite inferior da faixa de incerteza (kcal)
+  retrospectiveCaloriesMax Int?    // Limite superior da faixa de incerteza (kcal)
+  recallText               String? @db.Text // Relato em linguagem natural (recordatório alimentar)
+  recallBreakdown          Json?   // Itens/blocos estruturados estimados pela IA
 
-                        createdAt        DateTime @default(now())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+}
 
-  @@index([date(sort: Desc)])
+model WorkoutSession {
+  id             String   @id @default(cuid())
+  date           String   // "YYYY-MM-DD" compatível com DailyLog
+  trainingType   String   // "Musculação" | "Corrida" | "Híbrido" | etc.
+  workoutTitle   String?  // Título da sessão (ex: "Treino A - Peito/Tríceps")
+  caloriesBurned Int      // kcal estimadas desta sessão
+  durationMin    Int?     // Duração em minutos
+  sessionRpe     Float?   // Esforço percebido 1-10
+  source         String   @default("trainer_webhook")
+  createdAt      DateTime @default(now())
+
+  @@index([date])
 }
 
 model AiReport {
@@ -61,13 +90,14 @@ model AiReport {
   isRead    Boolean  @default(false)
 
   // Memória acumulativa — alimenta o contexto de prompts futuros
-  weekSummary     Json?  // WeekSummary: snapshot das métricas da semana
-  recommendations Json?  // String[]: diretrizes táticas extraídas do relatório
+  weekSummary     Json? // WeekSummary: snapshot das métricas da semana
+  recommendations Json? // String[]: diretrizes táticas extraídas do relatório
 
   // Decisão de recalibração — rastreabilidade e exibição no dashboard
-  recalibration   Json?  // RecalibrationResult: decisão da IA árbitro + reasoning
+  recalibration Json? // RecalibrationResult: decisão da IA árbitro + reasoning
 
   @@index([createdAt(sort: Desc)])
+  @@index([isRead, createdAt(sort: Desc)])
 }
 
 model FoodItem {
@@ -86,10 +116,9 @@ model FoodItem {
   isCustom    Boolean    @default(false)
   createdAt   DateTime   @default(now())
 
-  mealItems   MealItem[]
+  mealItems MealItem[]
 
   @@index([name])
-  @@index([barcode])
 }
 
 model Meal {
@@ -100,31 +129,33 @@ model Meal {
   createdAt DateTime   @default(now())
   updatedAt DateTime   @updatedAt
 
-  items     MealItem[]
+  items MealItem[]
 
   @@index([date])
 }
 
 model MealItem {
-  id         String    @id @default(cuid())
-  mealId     String
-  meal       Meal      @relation(fields: [mealId], references: [id], onDelete: Cascade)
+  id     String @id @default(cuid())
+  mealId String
+  meal   Meal   @relation(fields: [mealId], references: [id], onDelete: Cascade)
 
   foodItemId String?
   foodItem   FoodItem? @relation(fields: [foodItemId], references: [id], onDelete: SetNull)
 
-  name       String    // Nome do item no momento do consumo
-  amount     Float     // Quantidade consumida (ex: 150)
-  unit       String    // "g", "ml", "un", "porção"
+  name   String // Nome do item no momento do consumo
+  amount Float  // Quantidade consumida (ex: 150)
+  unit   String // "g", "ml", "un", "porção"
 
-  calories   Float     // kcal
-  protein    Float     // g
-  carbs      Float     // g
-  fat        Float     // g
-  fiber      Float?    // g
+  calories Float  // kcal
+  protein  Float  // g
+  carbs    Float  // g
+  fat      Float  // g
+  fiber    Float? // g
 
-  isQuickAdd Boolean   @default(false)
-  createdAt  DateTime  @default(now())
+  source     String   @default("catalog") // "catalog" | "custom" | "quick_add" | "vision_ai" | "barcode" | "ocr"
+  isQuickAdd Boolean  @default(false)
+  createdAt  DateTime @default(now())
 
   @@index([mealId])
+  @@index([foodItemId])
 }

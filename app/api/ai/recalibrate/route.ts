@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { runRecalibration } from '@/lib/recalibrationService';
 import { requireApiAuth } from '@/lib/auth';
+import { checkRateLimit } from '@/lib/rateLimit';
 
 export const maxDuration = 60;
 
@@ -13,6 +14,13 @@ export const maxDuration = 60;
 export async function POST(request: NextRequest) {
   const authError = requireApiAuth(request);
   if (authError) return authError;
+
+  const rateLimited = checkRateLimit(request, {
+    scope: 'ai:recalibrate',
+    maxRequests: 5,
+    windowMs: 15 * 60 * 1000,
+  });
+  if (rateLimited) return rateLimited;
 
   try {
     const apiKey = process.env.OPENROUTER_API_KEY;

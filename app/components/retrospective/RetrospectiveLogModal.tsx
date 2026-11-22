@@ -343,8 +343,13 @@ export default function RetrospectiveLogModal({
   const isExistingRetrospective = isEstimatedLoggingMode(existingLog?.loggingMode);
 
   return (
-    <ModalPortal isOpen={isOpen}>
-      <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 px-4 py-6 backdrop-blur-sm">
+    <ModalPortal isOpen={isOpen} onClose={onClose} ariaLabel={`Registro Retrospectivo ${formatDateBR(date)}`}>
+      <div
+        className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 px-4 py-6 backdrop-blur-sm"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) onClose();
+        }}
+      >
         <div className="w-full max-w-2xl rounded-3xl border border-slate-700/80 bg-slate-900 p-5 sm:p-6 shadow-2xl my-auto space-y-5">
           {/* Cabeçalho */}
           <div className="flex items-start justify-between gap-3">
@@ -456,7 +461,7 @@ export default function RetrospectiveLogModal({
                 <div className="flex items-center gap-2 text-xs text-emerald-200">
                   <Layers className="h-4 w-4 text-emerald-400 shrink-0" />
                   <span>
-                    Já pesados hoje: <strong>{trackedCalories} kcal</strong> e <strong>{trackedProtein}g prot</strong>
+                    Já registrados neste dia: <strong>{trackedCalories} kcal</strong> e <strong>{trackedProtein}g prot</strong>
                   </span>
                 </div>
                 <div className="flex bg-slate-900/90 rounded-lg p-0.5 border border-slate-700/80 text-[11px]">
@@ -465,6 +470,9 @@ export default function RetrospectiveLogModal({
                     onClick={() => {
                       setIsPartialMode(true);
                       setAiResult(null);
+                      setEditedItems([]);
+                      setEditedCalories('');
+                      setEditedProtein('');
                     }}
                     className={`px-2.5 py-1 rounded-md font-semibold transition ${
                       isPartialMode ? 'bg-emerald-600 text-white' : 'text-slate-400 hover:text-slate-200'
@@ -477,6 +485,9 @@ export default function RetrospectiveLogModal({
                     onClick={() => {
                       setIsPartialMode(false);
                       setAiResult(null);
+                      setEditedItems([]);
+                      setEditedCalories('');
+                      setEditedProtein('');
                     }}
                     className={`px-2.5 py-1 rounded-md font-semibold transition ${
                       !isPartialMode ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-slate-200'
@@ -488,7 +499,7 @@ export default function RetrospectiveLogModal({
               </div>
               <p className="text-[11px] text-slate-400">
                 {isPartialMode
-                  ? 'No modo parcial, preservamos o que você já pesou e somamos apenas a parcela estimada do que faltou (peso 0.75 no motor).'
+                  ? 'No modo parcial, preservamos o que você já pesou e somamos apenas a parcela estimada do que faltou (peso dinâmico proporcional no motor).'
                   : 'Substitui a estimativa considerando o dia inteiro.'}
               </p>
             </div>
@@ -520,10 +531,10 @@ export default function RetrospectiveLogModal({
                     type="button"
                     onClick={() => {
                       setAdherenceTier(tier.value);
-                      if (!aiResult) {
-                        setEditedCalories('');
-                        setEditedProtein('');
-                      }
+                      setAiResult(null);
+                      setEditedItems([]);
+                      setEditedCalories('');
+                      setEditedProtein('');
                     }}
                     className={`flex sm:flex-col items-center sm:items-start justify-between gap-1 rounded-2xl border p-3 text-left transition-all ${
                       isSelected ? style.active : style.idle

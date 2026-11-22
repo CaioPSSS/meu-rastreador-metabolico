@@ -140,6 +140,7 @@ export function computeMotorSignals(
 
   const loggingModeCounts: Record<LoggingMode, number> = {
     tracked: 0,
+    vision_estimated: 0,
     partial_completed: 0,
     retrospective_recall: 0,
     retrospective_scale: 0,
@@ -161,7 +162,11 @@ export function computeMotorSignals(
 
     if (hasCal && getLoggingModeWeight(mode, true) > 0) {
       loggingModeCounts[mode] += 1;
-      const w = getLoggingModeWeight(mode, true);
+      const w = getLoggingModeWeight(mode, true, {
+        totalCalories: log.caloriesConsumed,
+        retrospectiveCalories: log.retrospectiveCalories,
+        hasRecallText: Boolean(log.recallText),
+      });
       effectiveCalorieDaysRaw += w;
       if (mode === 'tracked') {
         exactDaysCount += 1;
@@ -232,13 +237,12 @@ export function computeMotorSignals(
       ? Math.round(Math.sqrt(sumSigmaSq) / recentCalLogs.length)
       : null;
 
-  // Dados de exercício e eat-back médio (65%)
+  // Dados de exercício e eat-back médio (65%) — inclui qualquer dia com gasto > 0 (AUD-P2-10)
   const trainingLogs = last14.filter(
     (l) =>
       typeof l.caloriesBurned === 'number' &&
       Number.isFinite(l.caloriesBurned) &&
-      l.caloriesBurned > 0 &&
-      l.trainingType !== 'Descanso',
+      l.caloriesBurned > 0,
   );
   const trainingDaysCount = trainingLogs.length;
   const exerciseBurnValues = trainingLogs.map((l) => l.caloriesBurned as number);

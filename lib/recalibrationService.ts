@@ -214,10 +214,55 @@ export async function runRecalibration(apiKey: string): Promise<{
     weightKg: latestWeight,
   });
 
-  // 4. Contexto histórico (weekSummaries das últimas 3 semanas)
+  // 4. Contexto histórico validado (weekSummaries das últimas 3 semanas — AUD-P3-07)
   const recentSummaries: WeekSummary[] = recentReports
-    .filter((r) => r.weekSummary !== null && typeof r.weekSummary === 'object')
-    .map((r) => r.weekSummary as unknown as WeekSummary);
+    .map((r) => {
+      if (!r.weekSummary || typeof r.weekSummary !== 'object' || Array.isArray(r.weekSummary)) {
+        return null;
+      }
+      const raw = r.weekSummary as Record<string, unknown>;
+      if (typeof raw.weekOf !== 'string') return null;
+      const rawAdherence =
+        raw.adherenceBreakdown && typeof raw.adherenceBreakdown === 'object' && !Array.isArray(raw.adherenceBreakdown)
+          ? (raw.adherenceBreakdown as Record<string, unknown>)
+          : {};
+      const adherenceBreakdown: WeekSummary['adherenceBreakdown'] = {};
+      for (const [k, v] of Object.entries(rawAdherence)) {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          (adherenceBreakdown as Record<string, number>)[k] = v;
+        }
+      }
+
+      const rawTraining =
+        raw.trainingDays && typeof raw.trainingDays === 'object' && !Array.isArray(raw.trainingDays)
+          ? (raw.trainingDays as Record<string, unknown>)
+          : {};
+      const trainingDays: Record<string, number> = {};
+      for (const [k, v] of Object.entries(rawTraining)) {
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          trainingDays[k.slice(0, 40)] = v;
+        }
+      }
+
+      const summary: WeekSummary = {
+        weekOf: raw.weekOf.slice(0, 10),
+        avgCalories: typeof raw.avgCalories === 'number' && Number.isFinite(raw.avgCalories) ? raw.avgCalories : null,
+        avgProteinG: typeof raw.avgProteinG === 'number' && Number.isFinite(raw.avgProteinG) ? raw.avgProteinG : null,
+        avgProteinPerKg: typeof raw.avgProteinPerKg === 'number' && Number.isFinite(raw.avgProteinPerKg) ? raw.avgProteinPerKg : null,
+        avgSleepHours: typeof raw.avgSleepHours === 'number' && Number.isFinite(raw.avgSleepHours) ? raw.avgSleepHours : null,
+        avgWaterMl: typeof raw.avgWaterMl === 'number' && Number.isFinite(raw.avgWaterMl) ? raw.avgWaterMl : null,
+        avgStressLevel: typeof raw.avgStressLevel === 'number' && Number.isFinite(raw.avgStressLevel) ? raw.avgStressLevel : null,
+        weightTrendKgPerWeek: typeof raw.weightTrendKgPerWeek === 'number' && Number.isFinite(raw.weightTrendKgPerWeek) ? raw.weightTrendKgPerWeek : null,
+        calorieCompliance: typeof raw.calorieCompliance === 'number' && Number.isFinite(raw.calorieCompliance) ? raw.calorieCompliance : null,
+        exactDaysCount: typeof raw.exactDaysCount === 'number' ? raw.exactDaysCount : 0,
+        estimatedDaysCount: typeof raw.estimatedDaysCount === 'number' ? raw.estimatedDaysCount : 0,
+        effectiveCalorieDays: typeof raw.effectiveCalorieDays === 'number' ? raw.effectiveCalorieDays : 0,
+        adherenceBreakdown,
+        trainingDays,
+      };
+      return summary;
+    })
+    .filter((s): s is WeekSummary => s !== null);
 
   // 5. Prompt e chamada à IA com parse/validação DENTRO do loop de fallback
   const userPrompt = buildArbiterPrompt(signals, settings, bounds, recentSummaries);
@@ -310,19 +355,33 @@ export async function runRecalibration(apiKey: string): Promise<{
   result.newTarget = proposedTarget;
   result.delta = actualDelta; // Delta autoritativo (calculado server-side)
 
-  // 7. Aplicar ajuste real (apenas quando shouldAdjust === true && actualDelta !== 0)
-  await prisma.userSettings.update({
-    where: { id: 'singleton' },
-    data: {
-      currentCalorieTarget: result.newTarget,
-      previousCalorieTarget: settings.currentCalorieTarget,
-      lastRecalcAt: new Date(),
-      recalcReason: 'ai_decision',
-    },
-  });
+  // 7. Aplicar ajuste real atomicamente com trilha TargetHistory
+  const appliedDate = new Date();
+  await prisma.$transaction([
+    prisma.userSettings.update({
+      where: { id: 'singleton' },
+      data: {
+        currentCalorieTarget: result.newTarget,
+        previousCalorieTarget: settings.currentCalorieTarget,
+        lastRecalcAt: appliedDate,
+        recalcReason: 'ai_decision',
+      },
+    }),
+    prisma.targetHistory.create({
+      data: {
+        previousTarget: settings.currentCalorieTarget,
+        newTarget: result.newTarget,
+        delta: result.delta,
+        reason: 'ai_decision',
+        goal: settings.goal,
+        weeklyRate: settings.weeklyRate,
+        reasoning: result.reasoning.slice(0, 1000),
+      },
+    }),
+  ]);
 
   result.applied = true;
-  result.appliedAt = new Date().toISOString();
+  result.appliedAt = appliedDate.toISOString();
   console.log(
     `[recalibrationService] Meta ajustada pela IA: ${settings.currentCalorieTarget} → ${result.newTarget} kcal` +
       ` (${result.delta > 0 ? '+' : ''}${result.delta} kcal)`,

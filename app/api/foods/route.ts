@@ -1,6 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { searchTacoFoods, CatalogFoodItem } from '@/lib/foodCatalog/search';
+import {
+  searchTacoFoods,
+  normalizeSearchText,
+  CatalogFoodItem,
+} from '@/lib/foodCatalog/search';
 import { requireApiAuth } from '@/lib/auth';
 import {
   foodPostSchema,
@@ -15,43 +19,53 @@ export async function GET(request: NextRequest) {
 
   const { searchParams } = new URL(request.url);
   const query = (searchParams.get('q') || '').slice(0, 120);
-  const rawLimit = parseInt(searchParams.get('limit') || '30', 10);
-  // Clamp estrito de limit (corrige ?limit=-1 retornando 94 itens e ?limit=abc retornando [])
-  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, rawLimit)) : 30;
+  const category = (searchParams.get('category') || '').slice(0, 60).trim() || null;
+  const rawLimit = parseInt(searchParams.get('limit') || '120', 10);
+  // Clamp estrito de limit (corrige ?limit=-1 e permite carregar todos os 95+ itens TACO)
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, rawLimit)) : 120;
 
   try {
-    // 1. Buscar alimentos customizados no banco
-    const customFoods = await prisma.foodItem.findMany({
-      where: query.trim()
-        ? {
-            OR: [
-              { name: { contains: query.trim(), mode: 'insensitive' } },
-              { brand: { contains: query.trim(), mode: 'insensitive' } },
-            ],
-          }
-        : undefined,
-      orderBy: { createdAt: 'desc' },
-      take: Math.min(50, limit),
-    });
+    const isCustomCategory = category === 'Personalizados';
+    const shouldFetchCustom = !category || category === 'Todos' || isCustomCategory;
 
-    const mappedCustom: CatalogFoodItem[] = customFoods.map((f) => ({
-      id: f.id,
-      name: f.name,
-      brand: f.brand,
-      barcode: f.barcode,
-      servingSize: f.servingSize,
-      servingUnit: f.servingUnit,
-      calories: f.calories,
-      protein: f.protein,
-      carbs: f.carbs,
-      fat: f.fat,
-      fiber: f.fiber,
-      sodium: f.sodium,
-      isCustom: f.isCustom,
-    }));
+    let mappedCustom: CatalogFoodItem[] = [];
+    if (shouldFetchCustom) {
+      // Busca itens customizados e filtra com normalização de acentos em JS (AUD-P2-11)
+      const customFoods = await prisma.foodItem.findMany({
+        orderBy: { createdAt: 'desc' },
+        take: 150,
+      });
 
-    // 2. Buscar na base TACO embutida
-    const tacoResults = searchTacoFoods(query, limit);
+      const qNorm = normalizeSearchText(query);
+      const terms = qNorm ? qNorm.split(/\s+/).filter(Boolean) : [];
+
+      const filteredCustom = terms.length
+        ? customFoods.filter((f) => {
+            const haystack = normalizeSearchText(`${f.name} ${f.brand ?? ''}`);
+            return terms.every((t) => haystack.includes(t));
+          })
+        : customFoods;
+
+      mappedCustom = filteredCustom.slice(0, Math.min(60, limit)).map((f) => ({
+        id: f.id,
+        name: f.name,
+        brand: f.brand,
+        category: 'Personalizados',
+        barcode: f.barcode,
+        servingSize: f.servingSize,
+        servingUnit: f.servingUnit,
+        calories: f.calories,
+        protein: f.protein,
+        carbs: f.carbs,
+        fat: f.fat,
+        fiber: f.fiber,
+        sodium: f.sodium,
+        isCustom: f.isCustom,
+      }));
+    }
+
+    // 2. Buscar na base TACO embutida com filtro server-side de categoria (AUD-P1-21)
+    const tacoResults = isCustomCategory ? [] : searchTacoFoods(query, limit, category);
 
     // 3. Mesclar (customizados do usuário primeiro)
     const combined = [...mappedCustom, ...tacoResults].slice(0, limit);
@@ -90,8 +104,8 @@ export async function POST(request: NextRequest) {
         protein: data.protein,
         carbs: data.carbs,
         fat: data.fat,
-        fiber: data.fiber ?? null,
-        sodium: data.sodium ?? null,
+        fiber: data.fiber !== undefined ? data.fiber : null,
+        sodium: data.sodium !== undefined ? data.sodium : null,
         isCustom: true,
       },
     });

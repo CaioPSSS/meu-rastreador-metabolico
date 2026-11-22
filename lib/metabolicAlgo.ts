@@ -300,7 +300,13 @@ export function recalculateAdaptiveTarget(
   });
 
   const effectiveCalorieDays = validCalorieLogs.reduce(
-    (sum, l) => sum + getLoggingModeWeight(l.loggingMode, true),
+    (sum, l) =>
+      sum +
+      getLoggingModeWeight(l.loggingMode, true, {
+        totalCalories: l.caloriesConsumed,
+        retrospectiveCalories: l.retrospectiveCalories,
+        hasRecallText: Boolean(l.recallText),
+      }),
     0,
   );
   const exactDaysCount = validCalorieLogs.filter(

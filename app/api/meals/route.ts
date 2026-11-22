@@ -227,6 +227,7 @@ export async function POST(request: NextRequest) {
           fat: data.fat,
           fiber: data.fiber ?? null,
           foodItemId: data.foodItemId ?? null,
+          source: data.source ?? (data.isQuickAdd ? 'quick_add' : 'catalog'),
           isQuickAdd: Boolean(data.isQuickAdd),
         },
       });
@@ -255,6 +256,7 @@ export async function POST(request: NextRequest) {
         fat: it.fat,
         fiber: it.fiber ?? null,
         foodItemId: it.foodItemId ?? null,
+        source: it.source ?? (it.isQuickAdd ? 'quick_add' : 'catalog'),
         isQuickAdd: Boolean(it.isQuickAdd),
       }));
 

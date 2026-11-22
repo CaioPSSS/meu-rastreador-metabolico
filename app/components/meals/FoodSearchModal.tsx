@@ -51,7 +51,6 @@ const CATEGORIES = [
   'Gorduras & Óleos',
   'Bebidas',
   'Doces',
-  'Industrializados',
   'Personalizados',
 ];
 
@@ -83,7 +82,7 @@ export default function FoodSearchModal({
   );
   const [addingItem, setAddingItem] = useState(false);
 
-  // Busca com debounce e AbortController
+  // Busca server-side com debounce, categoria e AbortController (AUD-P1-21)
   useEffect(() => {
     if (!isOpen || selectedFoodPreload) return;
 
@@ -91,10 +90,16 @@ export default function FoodSearchModal({
     const timer = setTimeout(async () => {
       setLoading(true);
       try {
-        const res = await fetch(
-          `/api/foods?q=${encodeURIComponent(query)}&limit=50`,
-          { signal: controller.signal }
-        );
+        const params = new URLSearchParams({
+          q: query,
+          limit: '120',
+        });
+        if (selectedCategory && selectedCategory !== 'Todos') {
+          params.set('category', selectedCategory);
+        }
+        const res = await fetch(`/api/foods?${params.toString()}`, {
+          signal: controller.signal,
+        });
         if (res.ok) {
           const data = await res.json();
           setFoods(data.foods || []);
@@ -113,7 +118,7 @@ export default function FoodSearchModal({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [isOpen, query, selectedFoodPreload]);
+  }, [isOpen, query, selectedCategory, selectedFoodPreload]);
 
   const activeFood = selectedFood ?? selectedFoodPreload ?? null;
 
@@ -123,11 +128,7 @@ export default function FoodSearchModal({
     onClose();
   };
 
-  const filteredFoods = foods.filter((f) => {
-    if (selectedCategory === 'Todos') return true;
-    if (selectedCategory === 'Personalizados') return f.isCustom;
-    return f.category === selectedCategory;
-  });
+  const filteredFoods = foods;
 
   // Cálculos proporcionais ao peso digitado
   const multiplier = activeFood
@@ -145,6 +146,11 @@ export default function FoodSearchModal({
 
     setAddingItem(true);
     try {
+      const source = activeFood.id.startsWith('off-')
+        ? 'barcode'
+        : activeFood.isCustom
+          ? 'custom'
+          : 'catalog';
       const res = await fetch('/api/meals', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -161,6 +167,7 @@ export default function FoodSearchModal({
           fat: calcFat,
           fiber: calcFiber,
           foodItemId: activeFood.id.startsWith('taco-') || activeFood.id.startsWith('off-') ? null : activeFood.id,
+          source,
           isQuickAdd: false,
         }),
       });
@@ -181,8 +188,13 @@ export default function FoodSearchModal({
   if (!isOpen) return null;
 
   return (
-    <ModalPortal isOpen={isOpen}>
-      <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 p-3 sm:p-4 backdrop-blur-md">
+    <ModalPortal isOpen={isOpen} onClose={handleCloseModal} ariaLabel={`Adicionar alimento ao ${mealName}`}>
+      <div
+        className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/85 p-3 sm:p-4 backdrop-blur-md"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) handleCloseModal();
+        }}
+      >
         <div className="w-full max-w-2xl bg-slate-900 border border-slate-700/80 rounded-3xl p-5 sm:p-6 shadow-2xl space-y-4 max-h-[90vh] flex flex-col my-auto">
           {/* Header */}
           <div className="flex items-center justify-between shrink-0">
@@ -190,6 +202,7 @@ export default function FoodSearchModal({
               {activeFood && (
                 <button
                   type="button"
+                  aria-label="Voltar para busca de alimentos"
                   onClick={() => {
                     setSelectedFood(null);
                     onClearPreload?.();
@@ -210,6 +223,7 @@ export default function FoodSearchModal({
             </div>
             <button
               type="button"
+              aria-label="Fechar busca de alimentos"
               onClick={handleCloseModal}
               className="p-1.5 text-slate-400 hover:text-white rounded-xl hover:bg-slate-800 transition"
             >
@@ -388,9 +402,12 @@ export default function FoodSearchModal({
                     </span>
                   </div>
 
-                  {/* Pills de Atalhos de Peso */}
+                  {/* Pills de Atalhos de Quantidade adaptados à unidade */}
                   <div className="flex gap-2 pt-1 flex-wrap">
-                    {[30, 50, 100, 150, 200, 250, 300].map((preset) => (
+                    {(['g', 'ml'].includes((activeFood.servingUnit || 'g').toLowerCase())
+                      ? [30, 50, 100, 150, 200, 250, 300]
+                      : [0.5, 1, 2, 3, 4]
+                    ).map((preset) => (
                       <button
                         key={preset}
                         type="button"
@@ -443,7 +460,10 @@ export default function FoodSearchModal({
               <div className="flex gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setSelectedFood(null)}
+                  onClick={() => {
+                    setSelectedFood(null);
+                    onClearPreload?.();
+                  }}
                   className="px-4 py-3 bg-slate-800 hover:bg-slate-700 text-slate-300 font-semibold rounded-xl text-sm transition"
                 >
                   Voltar

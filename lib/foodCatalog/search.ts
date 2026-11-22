@@ -19,7 +19,7 @@ export interface CatalogFoodItem {
 
 const TACO_ITEMS: CatalogFoodItem[] = tacoDataRaw as CatalogFoodItem[];
 
-function normalize(str: string): string {
+export function normalizeSearchText(str: string): string {
   return str
     .toLowerCase()
     .normalize('NFD')
@@ -28,44 +28,74 @@ function normalize(str: string): string {
 }
 
 /**
- * Busca rápida com ordenação por relevância (prefixo > palavra exata > substring)
+ * Busca rápida com ordenação por relevância (prefixo > frase exata > todos os termos AND > termos parciais),
+ * com filtro opcional por categoria server-side (AUD-P1-21, AUD-P2-11).
  */
-export function searchTacoFoods(query: string, limit = 25): CatalogFoodItem[] {
+export function searchTacoFoods(
+  query: string,
+  limit = 120,
+  category?: string | null,
+): CatalogFoodItem[] {
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit) || 120));
+  const categoryNorm = category && category !== 'Todos' ? normalizeSearchText(category) : null;
+
+  const pool = categoryNorm
+    ? TACO_ITEMS.filter((item) => item.category && normalizeSearchText(item.category) === categoryNorm)
+    : TACO_ITEMS;
+
   if (!query || query.trim().length === 0) {
-    return TACO_ITEMS.slice(0, limit);
+    return pool.slice(0, safeLimit);
   }
 
-  const q = normalize(query);
+  const q = normalizeSearchText(query);
   const terms = q.split(/\s+/).filter(Boolean);
 
-  const scored = TACO_ITEMS.map((item) => {
-    const nameNorm = normalize(item.name);
-    const brandNorm = item.brand ? normalize(item.brand) : '';
-    const catNorm = item.category ? normalize(item.category) : '';
-    const combined = `${nameNorm} ${brandNorm} ${catNorm}`;
+  const scored = pool
+    .map((item) => {
+      const nameNorm = normalizeSearchText(item.name);
+      const brandNorm = item.brand ? normalizeSearchText(item.brand) : '';
+      const catNorm = item.category ? normalizeSearchText(item.category) : '';
+      const combined = `${nameNorm} ${brandNorm} ${catNorm}`;
 
-    let score = 0;
+      let score = 0;
 
-    // Match exato no início do nome
-    if (nameNorm.startsWith(q)) {
-      score += 100;
-    } else if (nameNorm.includes(q)) {
-      score += 50;
-    }
-
-    // Match de cada termo individual
-    for (const term of terms) {
-      if (combined.includes(term)) {
-        score += 15;
+      if (nameNorm.startsWith(q)) {
+        score += 120;
+      } else if (nameNorm.includes(q)) {
+        score += 65;
       }
-    }
 
-    return { item, score };
-  })
+      let matchedTerms = 0;
+      for (const term of terms) {
+        if (combined.includes(term)) {
+          matchedTerms += 1;
+          score += nameNorm.includes(term) ? 20 : 10;
+        }
+      }
+
+      // Em buscas multi-termo, exige correspondência de todos os termos para evitar ruído OR excessivo
+      if (terms.length > 1 && matchedTerms < terms.length) {
+        return { item, score: 0 };
+      }
+
+      if (matchedTerms === terms.length && terms.length > 1) {
+        score += 35;
+      }
+
+      return { item, score };
+    })
     .filter((entry) => entry.score > 0)
     .sort((a, b) => b.score - a.score);
 
-  return scored.slice(0, limit).map((entry) => entry.item);
+  return scored.slice(0, safeLimit).map((entry) => entry.item);
+}
+
+export function getTacoCategories(): string[] {
+  const seen = new Set<string>();
+  for (const item of TACO_ITEMS) {
+    if (item.category) seen.add(item.category);
+  }
+  return Array.from(seen);
 }
 
 export function getAllTacoFoods(): CatalogFoodItem[] {

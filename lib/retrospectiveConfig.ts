@@ -5,6 +5,7 @@
 
 export type LoggingMode =
   | 'tracked'
+  | 'vision_estimated'
   | 'partial_completed'
   | 'retrospective_recall'
   | 'retrospective_scale'
@@ -64,6 +65,7 @@ export const DEFAULT_ADHERENCE_SCALE_CONFIG: AdherenceScaleConfig = {
 
 export const LOGGING_MODE_WEIGHTS: Record<LoggingMode, number> = {
   tracked: 1.0,
+  vision_estimated: 0.7,
   partial_completed: 0.75,
   retrospective_recall: 0.65,
   retrospective_scale: 0.4,
@@ -84,7 +86,7 @@ export const ADHERENCE_TIERS: ReadonlyArray<{
     label: 'Abaixo da meta',
     shortLabel: 'Abaixo',
     emoji: '🥗',
-    description: 'Dia corrido, sem apetite ou pulou refeição',
+    description: 'Dia corrido, menos apetite ou pulou refeição',
     uncertaintyPct: 0.15,
     accent: 'sky',
   },
@@ -93,34 +95,34 @@ export const ADHERENCE_TIERS: ReadonlyArray<{
     label: 'Na linha / OK',
     shortLabel: 'Na linha',
     emoji: '✅',
-    description: 'Comeu alimentos normais da rotina, sem pesar',
+    description: 'Alimentos habituais da rotina, sem pesagem exata',
     uncertaintyPct: 0.12,
     accent: 'emerald',
   },
   {
     value: 'minor_deviation',
-    label: 'Pouca porcaria',
-    shortLabel: 'Pouca porcaria',
+    label: 'Leve desvio',
+    shortLabel: 'Leve desvio',
     emoji: '🍪',
-    description: 'Um doce, lanche fora ou almoço mais calórico',
+    description: 'Sobremesa, lanche extra ou refeição um pouco mais calórica',
     uncertaintyPct: 0.15,
     accent: 'amber',
   },
   {
     value: 'off_diet',
-    label: 'Dia de porcaria',
-    shortLabel: 'Porcaria',
+    label: 'Refeição livre',
+    shortLabel: 'Ref. livre',
     emoji: '🍕',
-    description: 'Refeição pesada fora (pizza, lanche, bebida)',
+    description: 'Refeição fora do plano (pizza, hambúrguer, bebida)',
     uncertaintyPct: 0.18,
     accent: 'orange',
   },
   {
     value: 'binge',
-    label: 'Exagero / Chutei o balde',
-    shortLabel: 'Exagero',
+    label: 'Superávit alto / Evento',
+    shortLabel: 'Evento',
     emoji: '🎉',
-    description: 'Rodízio, festa, churrasco ou várias fugas no dia',
+    description: 'Rodízio, festa, churrasco ou várias refeições livres no dia',
     uncertaintyPct: 0.2,
     accent: 'rose',
   },
@@ -141,6 +143,7 @@ export const LOGGING_MODE_META: Record<
   { label: string; shortLabel: string; isEstimated: boolean }
 > = {
   tracked: { label: 'Pesado', shortLabel: 'Pesado', isEstimated: false },
+  vision_estimated: { label: 'Foto IA', shortLabel: 'Foto IA', isEstimated: true },
   partial_completed: { label: 'Parcial + Estimado', shortLabel: 'Parcial', isEstimated: true },
   retrospective_recall: { label: 'Recordatório IA', shortLabel: 'IA', isEstimated: true },
   retrospective_scale: { label: 'Escala Rápida', shortLabel: 'Escala', isEstimated: true },
@@ -149,6 +152,7 @@ export const LOGGING_MODE_META: Record<
 
 const VALID_LOGGING_MODES = new Set<string>([
   'tracked',
+  'vision_estimated',
   'partial_completed',
   'retrospective_recall',
   'retrospective_scale',
@@ -191,13 +195,45 @@ export function isEstimatedLoggingMode(mode?: string | null): boolean {
   return LOGGING_MODE_META[normalized].isEstimated;
 }
 
-export function getLoggingModeWeight(mode?: string | null, hasCalories = true): number {
+/**
+ * Peso dinâmico para dias parciais (AUD-P2-09): interpola proporcionalmente entre
+ * a fração pesada (peso 1.0) e a parcela estimada restante (0.65 com IA ou 0.40 na escala).
+ */
+export function computeDynamicPartialWeight(
+  totalCalories: number | null | undefined,
+  retrospectiveCalories: number | null | undefined,
+  hasRecallText = false,
+): number {
+  const total = typeof totalCalories === 'number' && Number.isFinite(totalCalories) ? totalCalories : 0;
+  const retro = typeof retrospectiveCalories === 'number' && Number.isFinite(retrospectiveCalories) ? Math.max(0, retrospectiveCalories) : 0;
+  if (total <= 0) return LOGGING_MODE_WEIGHTS.partial_completed;
+  const trackedFraction = Math.max(0, Math.min(1, (total - retro) / total));
+  const estimatedWeight = hasRecallText
+    ? LOGGING_MODE_WEIGHTS.retrospective_recall
+    : LOGGING_MODE_WEIGHTS.retrospective_scale;
+  return parseFloat((trackedFraction * 1.0 + (1 - trackedFraction) * estimatedWeight).toFixed(2));
+}
+
+export function getLoggingModeWeight(
+  mode?: string | null,
+  hasCalories = true,
+  context?: { totalCalories?: number | null; retrospectiveCalories?: number | null; hasRecallText?: boolean },
+): number {
   if (!hasCalories) return 0;
-  return LOGGING_MODE_WEIGHTS[normalizeLoggingMode(mode)];
+  const normalized = normalizeLoggingMode(mode);
+  if (normalized === 'partial_completed' && context) {
+    return computeDynamicPartialWeight(
+      context.totalCalories,
+      context.retrospectiveCalories,
+      Boolean(context.hasRecallText),
+    );
+  }
+  return LOGGING_MODE_WEIGHTS[normalized];
 }
 
 /**
  * Normaliza a configuração JSON do banco com fallback seguro para os defaults.
+ * Aceita fator 0 (jejum / proteína zero — AUD-P3-08).
  */
 export function normalizeAdherenceScaleConfig(raw: unknown): AdherenceScaleConfig {
   const base = DEFAULT_ADHERENCE_SCALE_CONFIG;
@@ -220,7 +256,7 @@ export function normalizeAdherenceScaleConfig(raw: unknown): AdherenceScaleConfi
 
   const parseFactor = (val: unknown, fallback: number) => {
     const n = Number(val);
-    return Number.isFinite(n) && n > 0 ? parseFloat(n.toFixed(2)) : fallback;
+    return Number.isFinite(n) && n >= 0 && n <= 3 ? parseFloat(n.toFixed(2)) : fallback;
   };
 
   return {
@@ -280,11 +316,13 @@ export function computeScaleEstimate(params: {
         ? Math.round(params.userWeightKg * 1.8)
         : 140;
 
-  // Se o usuário não marcou explicitamente proteína, usa 'normal' (com leve ajuste em 'below')
+  // Se o usuário não marcou explicitamente proteína, aplica defaults realistas por tier (AUD-P2-09)
   const effectiveProteinTier: ProteinTier = params.proteinTier ?? 'normal';
   let proteinMultiplier = config.proteinFactor[effectiveProteinTier];
-  if (!params.proteinTier && params.adherenceTier === 'below') {
-    proteinMultiplier = 0.85;
+  if (!params.proteinTier) {
+    if (params.adherenceTier === 'below') proteinMultiplier = 0.85;
+    else if (params.adherenceTier === 'off_diet') proteinMultiplier = 0.85;
+    else if (params.adherenceTier === 'binge') proteinMultiplier = 0.8;
   }
 
   const estimatedProtein = Math.max(0, Math.round(resolvedProteinBase * proteinMultiplier));

@@ -8,7 +8,7 @@
   --bg-elevated:   #1e293b;   /* inputs, tabela header */
 
   /* Bordas */
-  --border-subtle:         rgba(148, 163, 184, 0.10);
+  --border-subtle:         rgba(148, 163, 184, 0.12);
   --border-glow-emerald:   rgba(52,  211, 153, 0.28);
   --border-glow-sky:       rgba(56,  189, 248, 0.28);
   --border-glow-violet:    rgba(167, 139, 250, 0.28);
@@ -17,8 +17,8 @@
   --border-glow-rose:      rgba(251, 113, 133, 0.28);
 
   /* Fontes */
-  --font-sans: var(--font-geist-sans, 'Inter', system-ui, sans-serif);
-  --font-mono: var(--font-geist-mono, 'Fira Code', monospace);
+  --font-sans: var(--font-inter, 'Inter', system-ui, -apple-system, sans-serif);
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 /* ── Tema Inline (Tailwind v4) ─────────────────────────────────────────────── */
@@ -31,26 +31,28 @@
 
 /* ── Body / Base ───────────────────────────────────────────────────────────── */
 body {
-  background: var(--bg-base);
+  background-color: var(--bg-base);
   color: #e2e8f0;
   font-family: var(--font-sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  /* Textura sutil para evitar fundo "chapado" */
+  /* Textura sutil sem background-attachment: fixed (evita jank no iOS Safari — AUD-P2-16) */
   background-image:
-    radial-gradient(ellipse at 20% 10%, rgba(99, 102, 241, 0.04) 0%, transparent 50%),
-    radial-gradient(ellipse at 80% 80%, rgba(16, 185, 129, 0.03) 0%, transparent 50%);
-  background-attachment: fixed;
+    radial-gradient(ellipse at 20% 10%, rgba(99, 102, 241, 0.05) 0%, transparent 50%),
+    radial-gradient(ellipse at 80% 80%, rgba(16, 185, 129, 0.04) 0%, transparent 50%);
+  padding-bottom: env(safe-area-inset-bottom);
 }
 
-/* ── Scrollbar (webkit) ────────────────────────────────────────────────────── */
+/* ── Scrollbar ─────────────────────────────────────────────────────────────── */
 ::-webkit-scrollbar               { width: 6px; height: 6px; }
 ::-webkit-scrollbar-track         { background: var(--bg-surface); }
 ::-webkit-scrollbar-thumb         { background: #334155; border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover   { background: #475569; }
 
-/* Firefox */
 * { scrollbar-width: thin; scrollbar-color: #334155 var(--bg-surface); }
+
+.no-scrollbar::-webkit-scrollbar { display: none; }
+.no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
 
 /* ── Animações ─────────────────────────────────────────────────────────────── */
 @keyframes fadeInUp {
@@ -74,7 +76,7 @@ body {
 }
 
 .animate-fade-in-up {
-  animation: fadeInUp 0.4s ease-out both;
+  animation: fadeInUp 0.35s ease-out both;
 }
 
 .animate-shimmer {
@@ -89,7 +91,7 @@ body {
 
 /* ── Utilitário: Glassmorphism card ────────────────────────────────────────── */
 .glass-card {
-  background: rgba(15, 23, 42, 0.60);
+  background: rgba(15, 23, 42, 0.65);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border: 1px solid var(--border-subtle);
@@ -97,23 +99,37 @@ body {
   transition: border-color 0.25s ease, box-shadow 0.25s ease, transform 0.25s ease;
 }
 
-.glass-card:hover {
-  transform: translateY(-1px) scale(1.005);
+/* Evita sticky hover em dispositivos touch (AUD-P2-16) */
+@media (hover: hover) and (pointer: fine) {
+  .glass-card:hover {
+    transform: translateY(-1px) scale(1.005);
+  }
 }
 
-/* ── Collapse section ──────────────────────────────────────────────────────── */
+/* ── Collapse section via CSS Grid (nunca corta conteúdo > 600px) ──────────── */
 .collapse-section {
-  overflow: hidden;
-  transition: max-height 0.35s cubic-bezier(0.4, 0, 0.2, 1),
-              opacity     0.3s ease;
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 0.3s cubic-bezier(0.4, 0, 0.2, 1),
+              opacity 0.25s ease;
 }
 
-.collapse-section.closed {
-  max-height: 0;
-  opacity: 0;
+.collapse-section > * {
+  overflow: hidden;
 }
 
 .collapse-section.open {
-  max-height: 600px;
+  grid-template-rows: 1fr;
   opacity: 1;
+}
+
+/* ── Acessibilidade: Movimento Reduzido (WCAG 2.1 AA — AUD-P3-05) ──────────── */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

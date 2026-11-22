@@ -1,36 +1,40 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Metabolic Tracker — Controle Metabólico Adaptativo
 
-## Getting Started
+Aplicação web/PWA em **Next.js 16 (App Router) + React 19 + TypeScript + PostgreSQL/Neon (Prisma)** para acompanhamento nutricional, composição corporal e ajuste calórico semanal com **motor híbrido determinístico + IA (OpenRouter)**.
 
-First, run the development server:
+## Principais Recursos
+
+- **Motor Metabólico Adaptativo (Portão Semanal Único):**
+  - EWMA temporal contínua ($\alpha(\Delta t) = 1 - e^{-\Delta t / 4.48}$) resiliente a pesagens esparsas.
+  - Densidade energética unificada (`7700 kcal/kg`) e cálculo de TDEE base descontando `65%` de eat-back dos treinos (sem dupla contagem).
+  - Média uniforme `1/N` na ingestão com propagação de incerteza ($\sigma_{\bar{I}}$), eliminando viés MNAR.
+  - Clamping de segurança baseado em TMB/sexo aplicado **exclusivamente na meta calórica prescrita** (zero travas artificiais na ingestão diária).
+  - Árbitro IA semanal (Cron segunda-feira ou check-in manual) com validação aritmética server-side e trilha auditável em `TargetHistory`.
+- **Diário Alimentar Completo & IA Multimodal:**
+  - Base **TACO** integrada (**95 alimentos** em 17 categorias) com busca server-side acento-insensível.
+  - Scanner de código de barras (Open Food Facts + cache local), OCR de tabela nutricional por foto e estimativa de prato por visão computacional (`source: 'vision_ai'`).
+- **Sistema de Registro Retrospectivo Inteligente:**
+  - Escala qualitativa personalizável de 5 níveis, modo **Dia Parcial**, recordatório alimentar com IA, retomada rápida em lote (Catch-up) e pesos dinâmicos de confiabilidade.
+- **Gestão de Ciclo de Vida & Segurança:**
+  - Editor de perfil/fases (`loss` / `maintenance` / `gain`), histórico de alterações de meta (`TargetHistory`), arquivo completo de relatórios semanais da IA e exportação **JSON / CSV**.
+  - Autenticação fail-closed em produção com cookies HMAC-SHA256, isolamento de segredos, cabeçalhos CSP/HSTS, validação Zod em todas as rotas de API e PWA instalável.
+
+## Desenvolvimento Local
 
 ```bash
+npm install
+npx prisma generate
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Qualidade, Testes & CI
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+npx prisma validate
+npx tsc --noEmit --incremental false
+npm run lint
+npm test          # Vitest (testes unitários sob TZ=UTC)
+npm run build:app # Next.js production build
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Consulte [DOCUMENTATION.md](./DOCUMENTATION.md) para arquitetura detalhada, modelos Prisma, variáveis de ambiente e guia de migrações.

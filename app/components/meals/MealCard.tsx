@@ -57,6 +57,7 @@ export default function MealCard({
   const [editingItemId, setEditingItemId] = useState<string | null>(null);
   const [editAmount, setEditAmount] = useState<string>('');
   const [deletingItemId, setDeletingItemId] = useState<string | null>(null);
+  const [confirmingDeleteMeal, setConfirmingDeleteMeal] = useState(false);
 
   // Totais da refeição
   const mealCalories = Math.round(meal.items.reduce((sum, item) => sum + (item.calories || 0), 0));
@@ -85,7 +86,7 @@ export default function MealCard({
 
   const handleSaveEditAmount = async (item: MealItemData) => {
     const newAmount = Number(editAmount);
-    if (!newAmount || newAmount <= 0) {
+    if (!Number.isFinite(newAmount) || newAmount <= 0) {
       setEditingItemId(null);
       return;
     }
@@ -101,6 +102,9 @@ export default function MealCard({
           protein: Math.round(item.protein * scale * 10) / 10,
           carbs: Math.round(item.carbs * scale * 10) / 10,
           fat: Math.round(item.fat * scale * 10) / 10,
+          ...(item.fiber !== null && item.fiber !== undefined
+            ? { fiber: Math.round(item.fiber * scale * 10) / 10 }
+            : {}),
         }),
       });
 
@@ -115,13 +119,15 @@ export default function MealCard({
   };
 
   const handleDeleteMeal = async () => {
-    if (confirm(`Tem certeza que deseja excluir a refeição "${meal.name}"?`)) {
-      try {
-        await fetch(`/api/meals/${meal.id}`, { method: 'DELETE' });
+    try {
+      const res = await fetch(`/api/meals/${meal.id}`, { method: 'DELETE' });
+      if (res.ok) {
         onMealDeleted(meal.id);
-      } catch (err) {
-        console.error(err);
       }
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setConfirmingDeleteMeal(false);
     }
   };
 
@@ -197,14 +203,34 @@ export default function MealCard({
 
           {/* Opção de excluir refeição se for personalizada e vazia ou duplicada */}
           {meal.items.length === 0 && (meal.order >= 4 || isDuplicate) && (
-            <button
-              type="button"
-              onClick={handleDeleteMeal}
-              className="p-1.5 text-slate-500 hover:text-rose-400 rounded-lg hover:bg-rose-500/10 transition"
-              title="Excluir refeição vazia"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
+            confirmingDeleteMeal ? (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleDeleteMeal}
+                  className="px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold transition"
+                >
+                  Confirmar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmingDeleteMeal(false)}
+                  className="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 text-[11px] hover:text-white transition"
+                >
+                  Cancelar
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmingDeleteMeal(true)}
+                aria-label={`Excluir refeição ${meal.name}`}
+                className="p-1.5 text-slate-400 hover:text-rose-400 rounded-lg hover:bg-rose-500/10 transition"
+                title="Excluir refeição vazia"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )
           )}
         </div>
       </div>

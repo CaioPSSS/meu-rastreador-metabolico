@@ -75,6 +75,7 @@ export default function QuickAddModal({
           carbs: Number(carbs) || 0,
           fat: Number(fat) || 0,
           isQuickAdd: true,
+          source: 'quick_add',
         }),
       });
 
@@ -93,8 +94,13 @@ export default function QuickAddModal({
   };
 
   return (
-    <ModalPortal isOpen={isOpen}>
-      <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
+    <ModalPortal isOpen={isOpen} onClose={handleCloseModal} ariaLabel={`Adição Rápida em ${mealName}`}>
+      <div
+        className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+        onClick={(e) => {
+          if (e.target === e.currentTarget) handleCloseModal();
+        }}
+      >
         <div className="w-full max-w-md bg-slate-900 border border-slate-700/80 rounded-2xl p-6 shadow-2xl space-y-5 my-auto">
           {/* Header */}
           <div className="flex items-center justify-between">
