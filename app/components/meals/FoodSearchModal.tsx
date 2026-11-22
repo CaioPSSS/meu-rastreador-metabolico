@@ -23,6 +23,7 @@ interface FoodSearchModalProps {
   date: string;
   isOpen: boolean;
   onClose: () => void;
+  onClearPreload?: () => void;
   onSuccess: () => void;
   onOpenBarcode: () => void;
   onOpenOcr: () => void;
@@ -60,6 +61,7 @@ export default function FoodSearchModal({
   date,
   isOpen,
   onClose,
+  onClearPreload,
   onSuccess,
   onOpenBarcode,
   onOpenOcr,
@@ -188,7 +190,10 @@ export default function FoodSearchModal({
               {activeFood && (
                 <button
                   type="button"
-                  onClick={() => setSelectedFood(null)}
+                  onClick={() => {
+                    setSelectedFood(null);
+                    onClearPreload?.();
+                  }}
                   className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition"
                 >
                   <ChevronLeft className="h-5 w-5" />
@@ -219,10 +224,7 @@ export default function FoodSearchModal({
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => {
-                    handleCloseModal();
-                    onOpenVision();
-                  }}
+                  onClick={() => onOpenVision()}
                   className="flex items-center justify-center gap-1.5 p-2.5 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 rounded-xl text-xs font-semibold transition"
                 >
                   <Sparkles className="h-4 w-4" />
@@ -231,10 +233,7 @@ export default function FoodSearchModal({
 
                 <button
                   type="button"
-                  onClick={() => {
-                    handleCloseModal();
-                    onOpenBarcode();
-                  }}
+                  onClick={() => onOpenBarcode()}
                   className="flex items-center justify-center gap-1.5 p-2.5 bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-500/30 text-cyan-300 rounded-xl text-xs font-semibold transition"
                 >
                   <Camera className="h-4 w-4" />
@@ -243,10 +242,7 @@ export default function FoodSearchModal({
 
                 <button
                   type="button"
-                  onClick={() => {
-                    handleCloseModal();
-                    onOpenOcr();
-                  }}
+                  onClick={() => onOpenOcr()}
                   className="flex items-center justify-center gap-1.5 p-2.5 bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-500/30 text-indigo-300 rounded-xl text-xs font-semibold transition"
                 >
                   <Camera className="h-4 w-4" />
@@ -255,10 +251,7 @@ export default function FoodSearchModal({
 
                 <button
                   type="button"
-                  onClick={() => {
-                    handleCloseModal();
-                    onOpenCustomFood();
-                  }}
+                  onClick={() => onOpenCustomFood()}
                   className="flex items-center justify-center gap-1.5 p-2.5 bg-slate-800/80 hover:bg-slate-700/80 border border-slate-700 text-slate-300 rounded-xl text-xs font-semibold transition"
                 >
                   <Plus className="h-4 w-4" />

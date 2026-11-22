@@ -120,8 +120,9 @@ function parseReportContent(content: string): ParsedSection[] | null {
       const introLines: string[] = [];
 
       for (const line of lines) {
-        if (/^(\d+[\.\)]|[-*•·])\s+/.test(line)) {
-          actionItems.push(line.replace(/^(\d+[\.\)]|[-*•·])\s+/, ''));
+        const match = /^(?:\*{1,2})?(?:\d+[\.\)]|[-*•·])\s+(.+)$/.exec(line);
+        if (match) {
+          actionItems.push(match[1].replace(/^\*+|\*+$/g, '').trim());
         } else {
           introLines.push(line);
         }
@@ -159,8 +160,8 @@ function parseReportContent(content: string): ParsedSection[] | null {
 function cleanSectionTitle(chunk: string): string {
   // Remove emoji inicial e espaços
   let text = chunk.replace(/^(?:📊|🥩|⚠️|⚠|⚙️|⚙|🎯)\s*/u, '').trim();
-  // Remove título inicial: *Título:* ou **Título:** ou *Título*: ou Título: e eventuais traços/hifens
-  text = text.replace(/^(\*{0,2})[^\n\r:*]+(?::?\*{0,2}:?\*{0,2})\s*(-|–|—)?\s*/i, '').trim();
+  // Remove título inicial SOMENTE quando delimitado por dois-pontos `:` (evita devorar corpo sem título!)
+  text = text.replace(/^(?:\*{0,2})[^\n\r:*]{1,50}:\*{0,2}\s*(?:[-–—]\s*)?/i, '').trim();
   return text || chunk;
 }
 
@@ -179,9 +180,9 @@ export default function AiReportViewer({ content }: AiReportViewerProps) {
   if (sections) {
     return (
       <div className="space-y-4">
-        {sections.map((section) => (
+        {sections.map((section, sectionIdx) => (
           <div
-            key={section.id}
+            key={`${section.id}-${sectionIdx}`}
             className={`rounded-2xl border ${section.borderClass} ${section.bgClass} p-4 sm:p-5 transition-all shadow-sm`}
           >
             {/* Cabeçalho da seção */}

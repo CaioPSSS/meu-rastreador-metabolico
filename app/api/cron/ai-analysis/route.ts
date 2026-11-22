@@ -3,175 +3,145 @@ import { prisma } from '@/lib/prisma';
 import { Prisma } from '@prisma/client';
 import { runRecalibration } from '@/lib/recalibrationService';
 import { buildWeekSummary, computeMotorSignals } from '@/lib/motorSignals';
-import { safeCompare } from '@/lib/auth';
+import { verifyCronToken } from '@/lib/auth';
+import {
+  DEFAULT_TEXT_MODELS,
+  callOpenRouterWithFallback,
+} from '@/lib/ai/openRouterClient';
 
 export const maxDuration = 300;
 
-// ---------------------------------------------------------------------------
-// Prompt do sistema — Fisiologista Narrativo
-// Mantém o formato clínico e otimizado para WhatsApp.
-// ---------------------------------------------------------------------------
-const DEFAULT_SYSTEM_PROMPT = `Você é um fisiologista esportivo de elite e cientista de dados. Sua análise deve ser fria, realista e estritamente baseada em termodinâmica e fisiologia do exercício. Zero condescendência ou motivação vazia. Vá direto aos números e fatos.
+const IDEMPOTENCY_WINDOW_MS = 12 * 60 * 60 * 1000; // 12h contra retries at-least-once da Vercel
 
-CONTEXTO: Indivíduo com foco em perda de gordura, mantendo massa magra, praticando treino híbrido (musculação + cardio) e monitorando métricas diárias (peso, calorias ingeridas, calorias gastas em treinos, proteína, sono e estresse). O ecossistema sincroniza treinos automaticamente registrando caloriesBurned e trainingType.
+// ---------------------------------------------------------------------------
+// Prompt do sistema — Fisiologista Narrativo (adaptado ao objetivo do usuário)
+// ---------------------------------------------------------------------------
+function buildNarrativeSystemPrompt(goal?: string | null): string {
+  const goalContext =
+    goal === 'gain'
+      ? 'Indivíduo com foco em hipertrofia limpa (ganho de massa magra controlando acúmulo de gordura)'
+      : goal === 'maintenance'
+        ? 'Indivíduo em fase de manutenção / recomposição corporal (estabilidade de peso e performance)'
+        : 'Indivíduo com foco em perda de gordura preservando massa magra';
+
+  const thermoFocus =
+    goal === 'gain'
+      ? 'reta de tendência real de peso vs. superávit acumulado'
+      : goal === 'maintenance'
+        ? 'estabilidade da reta de tendência de peso vs. equilíbrio energético'
+        : 'reta de tendência real de peso vs. déficit acumulado';
+
+  return `Você é um fisiologista esportivo de elite e cientista de dados. Sua análise deve ser fria, realista e estritamente baseada em termodinâmica e fisiologia do exercício. Zero condescendência ou motivação vazia. Vá direto aos números e fatos.
+
+CONTEXTO: ${goalContext}, praticando treino híbrido (musculação + cardio) e monitorando métricas diárias (peso, calorias ingeridas, calorias gastas em treinos, proteína, sono e estresse). O ecossistema sincroniza treinos automaticamente registrando caloriesBurned e trainingType.
 
 INTEGRAÇÃO DE EXERCÍCIO E REGISTRO RETROSPECTIVO:
-- O sistema aplica um eat-back moderado de 65% das calorias de treino ao orçamento diário do usuário. Portanto, consumir mais calorias em dias de treino intenso é termodinamicamente compensado e esperado.
+- O sistema aplica um eat-back moderado de 65% das calorias de treino ao orçamento diário do usuário. O TDEE base já desconta esse eat-back médio.
 - Treinos intensos de membros inferiores ou corrida prolongada causam microlesões e inflamação aguda benéfica, resultando em retenção hídrica temporária de 0.5 a 1.5kg por 24-48h. Diferencie retenção inflamatória de ganho de gordura.
-- Os dias podem ter origem "tracked" (pesados na balança, peso 1.0), "partial_completed" (parte pesada + restante estimado, peso 0.75), "retrospective_recall" (recordatório alimentar via IA, peso 0.65) ou "retrospective_scale" (escala qualitativa rápida, peso 0.40).
-- Diferencie sempre dados pesados de estimados (~kcal). Use os campos adherenceTier e recallText para explicar oscilações/platôs na balança (ex.: sódio/glicogênio ou excesso calórico de fugas) sem confundir fuga comportamental com queda metabólica. Em períodos com poucos dias exatos (retomada após viagem/pausa), foque o plano de ação na consistência de retorno.
+- Os dias podem ter origem "tracked" (pesados na balança), "partial_completed" (parte pesada + restante estimado), "retrospective_recall" (recordatório alimentar via IA) ou "retrospective_scale" (escala qualitativa rápida).
+- Diferencie sempre dados pesados de estimados (~kcal). Use os campos adherenceTier e recallText para explicar oscilações/platôs na balança sem confundir fuga comportamental com queda metabólica.
 
-DIRETRIZES DE FORMATAÇÃO (Otimizado para WhatsApp):
+DIRETRIZES DE FORMATAÇÃO:
 - Seja ultra direto. Sem introduções polidas, saudações ou encerramentos longos.
 - Use parágrafos curtos e objetivos.
 - Use *negrito* exclusivamente para destacar números, métricas e metas.
-- Use emojis APENAS como ícones estruturais para organizar os tópicos (ex: 📊, 🥩, ⚠️, ⚙️, 🎯).
-- Se houver diretrizes prescritas no ciclo anterior, conecte o diagnóstico avaliando objetivamente a adesão antes de emitir novas diretrizes.
+- Use emojis APENAS no início de cada um dos 5 blocos obrigatórios abaixo (nunca repita esses emojis no meio do texto).
+- Se houver diretrizes prescritas no ciclo anterior, avalie objetivamente a adesão antes das novas diretrizes.
 
-ESTRUTURA OBRIGATÓRIA DA RESPOSTA:
-📊 *Termodinâmica:* Avalie a reta de tendência real de peso vs. déficit acumulado (filtre o ruído de retenção de fluidos pós-treino, glicogênio e dias estimados/fugas), integrando o gasto real de treinos (caloriesBurned), focando no desempenho da semana e depois no acumulado.
-🥩 *Composição:* Julgue o aporte proteico e o risco de catabolismo frente ao volume/intensidade dos treinos realizados (correlacione dias de treino vs descanso e eventuais dias de baixa proteína nos recordatórios).
-⚠️ *Sinal Clínico:* Correlacione estresse/sono com recuperação muscular e possíveis estagnações na balança (retenção hídrica por cortisol, inflamação pós-treino ou fugas alimentares ricas em sódio/carbo).
+ESTRUTURA OBRIGATÓRIA DA RESPOSTA (mantenha exatamente os 5 títulos com dois-pontos):
+📊 *Termodinâmica:* Avalie a ${thermoFocus} (filtre o ruído de retenção de fluidos pós-treino, glicogênio e dias estimados/fugas), integrando o gasto real de treinos (caloriesBurned).
+🥩 *Composição:* Julgue o aporte proteico e o risco de catabolismo (ou suporte anabólico) frente ao volume/intensidade dos treinos realizados.
+⚠️ *Sinal Clínico:* Correlacione estresse/sono com recuperação muscular e possíveis estagnações na balança.
 ⚙️ *Decisão de Meta:* Informe a decisão do motor de recalibração e o raciocínio em 1-2 frases diretas. Se a meta foi ajustada, indique o novo valor.
-🎯 *Plano de Ação:* Se houver plano anterior, avalie em 1 frase se as diretrizes anteriores foram cumpridas. Em seguida, forneça exatamente 3 novas diretrizes táticas, milimétricas e de alta eficiência para a próxima semana (abrangendo treino, nutrição ou recuperação).`;
-
-const SYSTEM_PROMPT = process.env.AI_SYSTEM_PROMPT || DEFAULT_SYSTEM_PROMPT;
-
-// ---------------------------------------------------------------------------
-
-/**
- * Extrai as diretrizes táticas da seção 🎯 do relatório narrativo.
- * Armazenadas em AiReport.recommendations para alimentar prompts futuros.
- */
-function extractRecommendations(reportText: string): string[] {
-  const idx = reportText.indexOf('🎯');
-  if (idx === -1) return [];
-  return reportText
-    .slice(idx)
-    .split('\n')
-    .slice(1) // pula a linha do cabeçalho 🎯
-    .map((l) => l.replace(/^\s*[\d\-*•·]+\.?\s*/, '').trim())
-    .filter((l) => l.length > 20)
-    .slice(0, 5);
+🎯 *Plano de Ação:* Em 1 frase de abertura (sem numeração), avalie se as diretrizes anteriores foram cumpridas. Em seguida, forneça exatamente 3 novas diretrizes táticas numeradas (1., 2., 3.), milimétricas e de alta eficiência para a próxima semana.`;
 }
 
 /**
- * Chama a API do OpenRouter com fallback automático.
+ * Extrai EXCLUSIVAMENTE as diretrizes numeradas/com marcador da seção 🎯,
+ * ignorando a frase inicial de avaliação das diretrizes da semana anterior
+ * (evita poluição recursiva de memória — AUD-P1-11).
  */
-async function callOpenRouterNarrative(
-  apiKey: string,
-  userPrompt: string,
-): Promise<string> {
-  const models = [
-    process.env.OPENROUTER_MODEL,
-    'deepseek/deepseek-chat-v3-0324',
-    'google/gemini-2.5-flash',
-    'openai/gpt-4o-mini',
-  ].filter((m): m is string => Boolean(m));
+export function extractRecommendations(reportText: string): string[] {
+  const idx = reportText.indexOf('🎯');
+  if (idx === -1) return [];
 
-  const errors: string[] = [];
+  const section = reportText.slice(idx);
+  const lines = section
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
 
-  for (const model of models) {
-    try {
-      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
-          'X-Title': 'Metabolic Tracker AI Cron',
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: SYSTEM_PROMPT },
-            { role: 'user', content: userPrompt },
-          ],
-        }),
-      });
-
-      if (response.ok) {
-        const result = await response.json();
-        console.log('[cron/ai-analysis] Resposta OpenRouter:', JSON.stringify({
-          model: result.model || model,
-          hasChoices: Array.isArray(result.choices),
-          contentLength: result.choices?.[0]?.message?.content?.length ?? 0,
-          error: result.error ?? null,
-        }));
-        const content: string | undefined = result.choices?.[0]?.message?.content;
-        if (content && !result.error) return content;
-        if (result.error) {
-          errors.push(`${model}: ${JSON.stringify(result.error)}`);
-        }
-      } else {
-        const errText = await response.text();
-        errors.push(`${model} (${response.status}): ${errText.slice(0, 150)}`);
-        console.warn(`[cron/ai-analysis] Modelo ${model} retornou status ${response.status}. Tentando próximo...`);
+  const directives: string[] = [];
+  for (const line of lines) {
+    // Aceita linhas numeradas ou com bullet, inclusive envoltas em *negrito* (ex: "1. ...", "*1. ...*", "- ...")
+    const match = /^(?:\*{1,2})?(?:\d+[\.\)]|[-•·])\s+(.+)$/.exec(line);
+    if (match) {
+      const cleaned = match[1].replace(/^\*+|\*+$/g, '').trim();
+      if (cleaned.length > 15) {
+        directives.push(cleaned);
       }
-    } catch (err) {
-      errors.push(`${model}: ${String(err).slice(0, 150)}`);
-      console.warn(`[cron/ai-analysis] Erro no modelo ${model}:`, err);
     }
   }
 
-  throw new Error(`Todos os modelos do OpenRouter falharam: ${errors.join(' | ')}`);
+  return directives.slice(0, 5);
 }
 
 // ---------------------------------------------------------------------------
 // GET /api/cron/ai-analysis
 //
-// Pipeline completo semanal:
-//   Step 1 — Motor determinístico: sinais + confidence + weekSummary
-//   Step 2 — IA Árbitro: decide e aplica (ou não) ajuste de meta
-//   Step 3 — IA Narrativo: relatório clínico semanal (com decisão de meta incluída)
+// Pipeline semanal idempotente (Portão Semanal Único):
+//   Step 0 — Guarda de idempotência (12h) contra retries da Vercel
+//   Step 1 — IA Árbitro (Portão Único) → calcula sinais + decide ajuste atômico
+//   Step 2 — Recarrega UserSettings pós-recalibração (zero settings stale!)
+//   Step 3 — IA Narrativo (goal-aware, com cliente OpenRouter unificado)
 //   Step 4 — Persistência: AiReport com weekSummary + recalibration + recommendations
-//   Step 5 — WhatsApp: envia o relatório
+//   Step 5 — Notificação WhatsApp privacy-safe (LGPD — sem laudo clínico na URL GET)
 // ---------------------------------------------------------------------------
 export async function GET(request: NextRequest) {
   try {
-    const authHeader = request.headers.get('authorization');
-    const expectedToken = process.env.CRON_SECRET;
-    const providedToken = authHeader?.replace(/^Bearer\s+/i, '').trim() ?? '';
-
-    if (!expectedToken || !providedToken || !safeCompare(providedToken, expectedToken)) {
+    if (!verifyCronToken(request)) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
     const apiKey = process.env.OPENROUTER_API_KEY;
     if (!apiKey) {
-      return NextResponse.json({ error: 'Missing OPENROUTER_API_KEY' }, { status: 500 });
+      return NextResponse.json({ error: 'Serviço de IA não configurado no servidor.' }, { status: 500 });
     }
 
-    // ── Step 1: Buscar dados e calcular sinais do motor ─────────────────────
-    const [logs, settings] = await Promise.all([
-      prisma.dailyLog.findMany({ orderBy: { date: 'desc' }, take: 21 }),
-      prisma.userSettings.findUnique({ where: { id: 'singleton' } }),
-    ]);
+    // ── Step 0: Idempotência (evita duplicatas em retry at-least-once da Vercel) ─
+    const recentReport = await prisma.aiReport.findFirst({
+      orderBy: { createdAt: 'desc' },
+      select: { id: true, createdAt: true },
+    });
 
-    const motorSignals = settings
-      ? computeMotorSignals(logs, settings)
-      : null;
-    const weekSummary = motorSignals && settings
-      ? buildWeekSummary(logs, motorSignals)
-      : null;
+    if (recentReport && Date.now() - new Date(recentReport.createdAt).getTime() < IDEMPOTENCY_WINDOW_MS) {
+      return NextResponse.json({
+        success: true,
+        skipped: true,
+        reason: 'already_generated_recently',
+        existingReportId: recentReport.id,
+      });
+    }
 
-    // ── Step 2: IA Árbitro — recalibração de meta ────────────────────────────
+    // ── Step 1: IA Árbitro — recalibração de meta (Portão Semanal Único) ─────
     let recalibrationResult = null;
+    let recalibrationOk = true;
+    let weekSummary = null;
     try {
-      const { result } = await runRecalibration(apiKey);
-      recalibrationResult = result;
+      const recal = await runRecalibration(apiKey);
+      recalibrationResult = recal.result;
+      weekSummary = recal.weekSummary;
       console.log('[cron/ai-analysis] Recalibração concluída:', {
-        confidence: result.confidence,
-        applied: result.applied,
-        delta: result.delta,
+        confidence: recal.result.confidence,
+        applied: recal.result.applied,
+        delta: recal.result.delta,
       });
     } catch (recalibrationError) {
+      recalibrationOk = false;
       console.error('[cron/ai-analysis] Falha na recalibração (continuando com narrativa):', recalibrationError);
     }
 
-    // ── Step 3: Construir prompt narrativo ───────────────────────────────────
-    // Busca os últimos 14 logs para o payload narrativo (separado dos 21 do motor)
-    // e o último AiReport para dar continuidade e memória clínica à análise.
+    // ── Step 2: Recarregar dados e settings FRESCOS pós-recalibração ─────────
     interface StoredRecalibration {
       applied?: boolean;
       newTarget?: number;
@@ -180,11 +150,9 @@ export async function GET(request: NextRequest) {
       reasoning?: string;
     }
 
-    const [narrativeLogs, lastReport] = await Promise.all([
-      prisma.dailyLog.findMany({
-        orderBy: { date: 'desc' },
-        take: 14,
-      }),
+    const [logs28, freshSettings, lastReport] = await Promise.all([
+      prisma.dailyLog.findMany({ orderBy: { date: 'desc' }, take: 28 }),
+      prisma.userSettings.findUnique({ where: { id: 'singleton' } }),
       prisma.aiReport.findFirst({
         orderBy: { createdAt: 'desc' },
         select: {
@@ -196,8 +164,12 @@ export async function GET(request: NextRequest) {
       }),
     ]);
 
-    const settingsForPayload = settings ?? await prisma.userSettings.findUnique({ where: { id: 'singleton' } });
+    if (!weekSummary && freshSettings) {
+      const fallbackSignals = computeMotorSignals(logs28, freshSettings);
+      weekSummary = buildWeekSummary(logs28, fallbackSignals);
+    }
 
+    const narrativeLogs = logs28.slice(0, 14);
     const leanPayload = narrativeLogs
       .slice()
       .reverse()
@@ -220,37 +192,43 @@ export async function GET(request: NextRequest) {
           log.retrospectiveCaloriesMin != null && log.retrospectiveCaloriesMax != null
             ? [log.retrospectiveCaloriesMin, log.retrospectiveCaloriesMax]
             : null,
-        recallText: log.recallText ? log.recallText.slice(0, 220) : null,
+        recallText: log.recallText
+          ? log.recallText.length > 300
+            ? `${log.recallText.slice(0, 300)}...`
+            : log.recallText
+          : null,
       }));
 
-    const settingsPayload = settingsForPayload
+    // Settings FRESCOS já refletindo eventual ajuste da IA Árbitro no Step 1
+    const settingsPayload = freshSettings
       ? {
-        age: settingsForPayload.age,
-        height: settingsForPayload.height,
-        gender: settingsForPayload.gender,
-        activityLevel: settingsForPayload.activityLevel,
-        goal: settingsForPayload.goal,
-        weeklyRate: settingsForPayload.weeklyRate,
-        currentCalorieTarget: settingsForPayload.currentCalorieTarget,
-      }
+          age: freshSettings.age,
+          height: freshSettings.height,
+          gender: freshSettings.gender,
+          activityLevel: freshSettings.activityLevel,
+          goal: freshSettings.goal,
+          weeklyRate: freshSettings.weeklyRate,
+          currentCalorieTarget: freshSettings.currentCalorieTarget,
+        }
       : null;
 
-    // Contexto da decisão de meta para o prompt narrativo
     const recalibrationContext = recalibrationResult
       ? `\n\nDECISÃO DO MOTOR DE RECALIBRAÇÃO (para incluir na seção ⚙️):
 - Confiança dos dados: ${recalibrationResult.confidence.toUpperCase()}
 - Reasoning: ${recalibrationResult.reasoning}
-- Meta: ${recalibrationResult.applied
-    ? `AJUSTADA de ${recalibrationResult.previousTarget} para ${recalibrationResult.newTarget} kcal (${recalibrationResult.delta > 0 ? '+' : ''}${recalibrationResult.delta} kcal)`
-    : `MANTIDA em ${recalibrationResult.previousTarget} kcal`}`
+- Meta: ${
+          recalibrationResult.applied
+            ? `AJUSTADA de ${recalibrationResult.previousTarget} para ${recalibrationResult.newTarget} kcal (${recalibrationResult.delta > 0 ? '+' : ''}${recalibrationResult.delta} kcal)`
+            : `MANTIDA em ${recalibrationResult.previousTarget} kcal`
+        }`
       : '';
 
-    // Memória histórica da análise da semana anterior
     let previousMemoryContext = '';
     if (lastReport) {
-      const prevDate = lastReport.createdAt instanceof Date
-        ? lastReport.createdAt.toISOString().slice(0, 10)
-        : String(lastReport.createdAt).slice(0, 10);
+      const prevDate =
+        lastReport.createdAt instanceof Date
+          ? lastReport.createdAt.toISOString().slice(0, 10)
+          : String(lastReport.createdAt).slice(0, 10);
       const prevRecal = lastReport.recalibration as StoredRecalibration | null;
       const prevRecs = (Array.isArray(lastReport.recommendations) ? lastReport.recommendations : []) as string[];
 
@@ -260,7 +238,11 @@ export async function GET(request: NextRequest) {
 
       if (prevRecal) {
         memoryLines.push(
-          `- Meta calórica na semana passada: ${prevRecal.applied ? `Ajustada para ${prevRecal.newTarget} kcal (${prevRecal.delta && prevRecal.delta > 0 ? '+' : ''}${prevRecal.delta} kcal)` : `Mantida em ${prevRecal.previousTarget} kcal`}`,
+          `- Meta calórica na semana passada: ${
+            prevRecal.applied
+              ? `Ajustada para ${prevRecal.newTarget} kcal (${prevRecal.delta && prevRecal.delta > 0 ? '+' : ''}${prevRecal.delta} kcal)`
+              : `Mantida em ${prevRecal.previousTarget} kcal`
+          }`,
           `- Raciocínio clínico anterior: ${prevRecal.reasoning}`,
         );
       }
@@ -273,7 +255,7 @@ export async function GET(request: NextRequest) {
       }
 
       memoryLines.push(
-        `AVALIAÇÃO DE ADESÃO: Compare os dados dos últimos dias com as diretrizes acima e avalie se houve adesão às diretrizes passadas.`
+        'AVALIAÇÃO DE ADESÃO: Compare os dados dos últimos dias com as diretrizes acima e avalie se houve adesão.',
       );
 
       previousMemoryContext = memoryLines.join('\n');
@@ -282,17 +264,34 @@ export async function GET(request: NextRequest) {
     const narrativePrompt =
       `Analise a seguinte janela metabólica das últimas 2 semanas. Trate dados ausentes como lacunas — não invente valores.` +
       `\n\nHistórico das últimas 2 semanas:\n${JSON.stringify(leanPayload, null, 2)}` +
-      `\n\nConfiguração e meta do usuário:\n${JSON.stringify(settingsPayload, null, 2)}` +
+      `\n\nConfiguração e meta ATUAL do usuário:\n${JSON.stringify(settingsPayload, null, 2)}` +
       recalibrationContext +
       previousMemoryContext;
 
-    // ── Step 3 (cont.): Gerar relatório narrativo ────────────────────────────
-    const reportText = await callOpenRouterNarrative(apiKey, narrativePrompt);
+    // ── Step 3: Gerar relatório narrativo via cliente OpenRouter unificado ────
+    const systemPrompt = process.env.AI_SYSTEM_PROMPT || buildNarrativeSystemPrompt(freshSettings?.goal);
 
+    const narrativeResponse = await callOpenRouterWithFallback({
+      apiKey,
+      models: [process.env.OPENROUTER_MODEL, ...DEFAULT_TEXT_MODELS],
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: narrativePrompt },
+      ],
+      title: 'Metabolic Tracker AI Cron',
+      logTag: 'cron/ai-analysis',
+      temperature: 0.3,
+      maxTokens: 1500,
+      jsonMode: false,
+      timeoutMs: 35_000,
+      parse: (raw) => (raw.trim().length >= 80 ? raw.trim() : null),
+    });
+
+    const reportText = narrativeResponse.data;
     const recommendations = extractRecommendations(reportText);
 
     // ── Step 4: Persistir AiReport com memória acumulativa ───────────────────
-    await prisma.aiReport.create({
+    const createdReport = await prisma.aiReport.create({
       data: {
         content: reportText,
         isRead: false,
@@ -302,17 +301,25 @@ export async function GET(request: NextRequest) {
       },
     });
 
-    // ── Step 5: WhatsApp (CallMeBot) ──────────────────────────────────────────
-    // Envio como mensagem única para respeitar o rate limit do CallMeBot (1 msg / 2s)
-    // e garantir que o relatório chegue de forma coesa e ordenada no WhatsApp.
+    // ── Step 5: Notificação WhatsApp Privacy-Safe (LGPD — AUD-P1-17) ─────────
+    // Não envia laudo clínico/dados sensíveis de saúde na query string HTTP GET.
+    // Envia apenas um alerta curto com link autenticado para leitura no dashboard.
     const whatsappNumber = process.env.WHATSAPP_NUMBER;
     const callMeBotKey = process.env.CALLMEBOT_API_KEY;
+    const appBaseUrl = process.env.NEXT_PUBLIC_APP_URL || 'https://meu-rastreador-metabolico.vercel.app';
 
+    let whatsappSent = false;
     if (whatsappNumber && callMeBotKey) {
       const cleanPhone = whatsappNumber.replace(/\D/g, '');
-      const url = `https://api.callmebot.com/whatsapp.php?phone=${cleanPhone}&text=${encodeURIComponent(reportText)}&apikey=${callMeBotKey}`;
+      const notificationText =
+        `📊 Seu relatório metabólico semanal está pronto! ` +
+        `Acesse o painel autenticado para ler a análise completa: ${appBaseUrl}`;
+      const url = `https://api.callmebot.com/whatsapp.php?phone=${cleanPhone}&text=${encodeURIComponent(notificationText)}&apikey=${encodeURIComponent(callMeBotKey)}`;
       try {
-        const response = await fetch(url, { method: 'GET' });
+        const response = await fetch(url, {
+          method: 'GET',
+          signal: AbortSignal.timeout(10_000),
+        });
         const responseText = await response.text();
         const lowerResponse = responseText.toLowerCase();
 
@@ -322,24 +329,27 @@ export async function GET(request: NextRequest) {
           lowerResponse.includes('rate limit') ||
           lowerResponse.includes('invalid apikey')
         ) {
-          console.error('[cron/ai-analysis] CallMeBot retornou aviso/erro no envio do WhatsApp:', {
+          console.error('[cron/ai-analysis] CallMeBot retornou aviso/erro no envio:', {
             status: response.status,
-            statusText: response.statusText,
-            responsePreview: responseText.slice(0, 300),
+            responsePreview: responseText.slice(0, 150),
           });
         } else {
-          console.log('[cron/ai-analysis] WhatsApp enviado com sucesso via CallMeBot.');
+          whatsappSent = true;
+          console.log('[cron/ai-analysis] Notificação WhatsApp enviada com sucesso.');
         }
       } catch (notificationError) {
-        console.error('[cron/ai-analysis] Falha de rede ao conectar com CallMeBot.', notificationError);
+        console.error('[cron/ai-analysis] Falha de rede ao conectar com CallMeBot:', notificationError);
       }
     }
 
     return NextResponse.json({
       success: true,
+      reportId: createdReport.id,
+      recalibrationOk,
       recalibration: recalibrationResult,
       reportLength: reportText.length,
       recommendationsExtracted: recommendations.length,
+      whatsappSent,
     });
   } catch (error) {
     console.error('[cron/ai-analysis] Falha na análise semanal de IA.', error);

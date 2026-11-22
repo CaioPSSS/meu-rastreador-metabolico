@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { syncDailyLogFromMeals } from '@/lib/mealSync';
+import { requireApiAuth } from '@/lib/auth';
+import { isValidCalendarISODate } from '@/lib/dateUtils';
+import { mealPostSchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,16 +14,51 @@ const DEFAULT_MEAL_NAMES = [
   'Jantar',
 ];
 
+const VIRTUAL_MEAL_PREFIX = 'virtual:';
+
+function buildVirtualMealId(date: string, order: number, name: string): string {
+  return `${VIRTUAL_MEAL_PREFIX}${date}:${order}:${name}`;
+}
+
+function parseVirtualMealId(mealId: string): { date: string; order: number; name: string } | null {
+  if (!mealId.startsWith(VIRTUAL_MEAL_PREFIX)) return null;
+  const rest = mealId.slice(VIRTUAL_MEAL_PREFIX.length);
+  const firstColon = rest.indexOf(':');
+  const secondColon = firstColon !== -1 ? rest.indexOf(':', firstColon + 1) : -1;
+  if (firstColon === -1 || secondColon === -1) return null;
+
+  const date = rest.slice(0, firstColon);
+  const order = Number(rest.slice(firstColon + 1, secondColon));
+  const name = rest.slice(secondColon + 1).trim();
+
+  if (!isValidCalendarISODate(date) || !Number.isInteger(order) || order < 0 || !name) {
+    return null;
+  }
+  return { date, order, name };
+}
+
+/**
+ * GET /api/meals?date=YYYY-MM-DD
+ * 100% READ-ONLY (AUD-P1-16): nunca cria, mescla ou deleta linhas no PostgreSQL.
+ * Quando o dia ainda não tem refeições persistidas, devolve os 4 slots virtuais padrão
+ * que serão materializados sob demanda apenas no primeiro POST.
+ */
 export async function GET(request: NextRequest) {
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
+
   const { searchParams } = new URL(request.url);
   const date = searchParams.get('date');
 
-  if (!date) {
-    return NextResponse.json({ error: 'Parâmetro date é obrigatório.' }, { status: 400 });
+  if (!date || !isValidCalendarISODate(date)) {
+    return NextResponse.json(
+      { error: 'Parâmetro date inválido (formato esperado: YYYY-MM-DD).' },
+      { status: 400 },
+    );
   }
 
   try {
-    let meals = await prisma.meal.findMany({
+    const persistedMeals = await prisma.meal.findMany({
       where: { date },
       include: {
         items: {
@@ -30,94 +68,17 @@ export async function GET(request: NextRequest) {
       orderBy: { order: 'asc' },
     });
 
-    // Se o dia ainda não tiver refeições inicializadas, criar as 4 padrão com proteção contra concorrência
-    if (meals.length === 0) {
-      for (let i = 0; i < DEFAULT_MEAL_NAMES.length; i++) {
-        const name = DEFAULT_MEAL_NAMES[i];
-        const existing = await prisma.meal.findFirst({
-          where: { date, name },
-        });
-        if (!existing) {
-          try {
-            await prisma.meal.create({
-              data: {
-                date,
-                name,
-                order: i,
-              },
-            });
-          } catch (createErr) {
-            console.warn('[api/meals GET] Criação concorrente evitada para:', name, createErr);
-          }
-        }
-      }
+    const meals =
+      persistedMeals.length > 0
+        ? persistedMeals
+        : DEFAULT_MEAL_NAMES.map((name, order) => ({
+            id: buildVirtualMealId(date, order, name),
+            date,
+            name,
+            order,
+            items: [],
+          }));
 
-      meals = await prisma.meal.findMany({
-        where: { date },
-        include: {
-          items: {
-            orderBy: { createdAt: 'asc' },
-          },
-        },
-        orderBy: { order: 'asc' },
-      });
-    }
-
-    // Auto-reparo de duplicatas (self-healing): se houver mais de uma refeição com o mesmo nome na data
-    const mealMap = new Map<string, typeof meals>();
-    for (const m of meals) {
-      const list = mealMap.get(m.name) || [];
-      list.push(m);
-      mealMap.set(m.name, list);
-    }
-
-    let hasDuplicates = false;
-    for (const [, duplicates] of mealMap.entries()) {
-      if (duplicates.length > 1) {
-        hasDuplicates = true;
-        // Ordena para manter a que tem itens (ou a mais antiga) como principal
-        duplicates.sort((a, b) => {
-          if (b.items.length !== a.items.length) {
-            return b.items.length - a.items.length;
-          }
-          return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-        });
-
-        const primary = duplicates[0];
-        const redundant = duplicates.slice(1);
-
-        for (const red of redundant) {
-          // Se a duplicata redundante tiver itens, migra para a refeição principal
-          if (red.items.length > 0) {
-            await prisma.mealItem.updateMany({
-              where: { mealId: red.id },
-              data: { mealId: primary.id },
-            });
-          }
-          // Deleta a refeição duplicada
-          await prisma.meal.delete({
-            where: { id: red.id },
-          });
-        }
-      }
-    }
-
-    if (hasDuplicates) {
-      // Recarrega a lista de refeições limpas
-      meals = await prisma.meal.findMany({
-        where: { date },
-        include: {
-          items: {
-            orderBy: { createdAt: 'asc' },
-          },
-        },
-        orderBy: { order: 'asc' },
-      });
-      // Sincroniza o DailyLog caso itens tenham sido consolidados
-      await syncDailyLogFromMeals(date);
-    }
-
-    // Calcular somatórios
     let totalCalories = 0;
     let totalProtein = 0;
     let totalCarbs = 0;
@@ -150,134 +111,165 @@ export async function GET(request: NextRequest) {
   }
 }
 
-export async function POST(request: NextRequest) {
-  try {
-    const body = await request.json();
-    const { action } = body;
+/**
+ * Resolve um mealId real ou virtual (materializando as 4 refeições padrão caso necessário)
+ * e retorna o ID persistido + data autoritativa do banco (nunca confia em body.date).
+ */
+async function resolvePersistedMeal(
+  mealId: string,
+): Promise<{ id: string; date: string } | null> {
+  const virtual = parseVirtualMealId(mealId);
+  if (virtual) {
+    const existingForDate = await prisma.meal.findMany({
+      where: { date: virtual.date },
+      orderBy: { order: 'asc' },
+    });
 
+    const matchedExisting = existingForDate.find(
+      (m) => m.name.toLowerCase() === virtual.name.toLowerCase(),
+    );
+    if (matchedExisting) {
+      return { id: matchedExisting.id, date: matchedExisting.date };
+    }
+
+    // Materializa os 4 slots padrão para manter consistência visual ao iniciar o dia
+    if (existingForDate.length === 0) {
+      let targetId: string | null = null;
+      for (let i = 0; i < DEFAULT_MEAL_NAMES.length; i++) {
+        const slotName = DEFAULT_MEAL_NAMES[i];
+        const created = await prisma.meal.create({
+          data: { date: virtual.date, name: slotName, order: i },
+        });
+        if (slotName.toLowerCase() === virtual.name.toLowerCase()) {
+          targetId = created.id;
+        }
+      }
+      if (targetId) {
+        return { id: targetId, date: virtual.date };
+      }
+    }
+
+    const created = await prisma.meal.create({
+      data: {
+        date: virtual.date,
+        name: virtual.name,
+        order: virtual.order,
+      },
+    });
+    return { id: created.id, date: created.date };
+  }
+
+  const persisted = await prisma.meal.findUnique({
+    where: { id: mealId },
+    select: { id: true, date: true },
+  });
+  return persisted;
+}
+
+export async function POST(request: NextRequest) {
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
+
+  const json = await parseJsonBody(request);
+  if (!json.ok) return json.response;
+
+  const parsed = mealPostSchema.safeParse(json.data);
+  if (!parsed.success) {
+    return zodErrorResponse(parsed.error);
+  }
+
+  const data = parsed.data;
+
+  try {
     // Ação 1: Criar nova refeição personalizada
-    if (action === 'create_meal') {
-      const { date, name } = body;
-      if (!date || !name) {
-        return NextResponse.json({ error: 'Data e nome da refeição são obrigatórios.' }, { status: 400 });
+    if (data.action === 'create_meal') {
+      const existingCount = await prisma.meal.count({ where: { date: data.date } });
+
+      // Se o dia ainda estava totalmente virtual, materializa as 4 padrão antes de adicionar a nova
+      let nextOrder = existingCount;
+      if (existingCount === 0) {
+        for (let i = 0; i < DEFAULT_MEAL_NAMES.length; i++) {
+          await prisma.meal.create({
+            data: { date: data.date, name: DEFAULT_MEAL_NAMES[i], order: i },
+          });
+        }
+        nextOrder = DEFAULT_MEAL_NAMES.length;
       }
 
-      const count = await prisma.meal.count({ where: { date } });
       const meal = await prisma.meal.create({
         data: {
-          date,
-          name: name.trim(),
-          order: count,
+          date: data.date,
+          name: data.name,
+          order: nextOrder,
         },
         include: { items: true },
       });
 
-      return NextResponse.json({ meal });
+      return NextResponse.json({ meal }, { status: 201 });
     }
 
     // Ação 2: Adicionar item à refeição (Alimento ou Quick Add)
-    if (action === 'add_item') {
-      const {
-        mealId,
-        date,
-        name,
-        amount,
-        unit,
-        calories,
-        protein,
-        carbs,
-        fat,
-        fiber,
-        foodItemId,
-        isQuickAdd,
-      } = body;
-
-      if (!mealId || !name || calories === undefined) {
-        return NextResponse.json({ error: 'Campos obrigatórios ausentes para adicionar item.' }, { status: 400 });
+    if (data.action === 'add_item') {
+      const resolvedMeal = await resolvePersistedMeal(data.mealId);
+      if (!resolvedMeal) {
+        return NextResponse.json({ error: 'Refeição não encontrada.' }, { status: 404 });
       }
 
       const item = await prisma.mealItem.create({
         data: {
-          mealId,
-          name: name.trim(),
-          amount: Number(amount) || 1,
-          unit: unit || 'g',
-          calories: Number(calories) || 0,
-          protein: Number(protein) || 0,
-          carbs: Number(carbs) || 0,
-          fat: Number(fat) || 0,
-          fiber: fiber !== undefined && fiber !== null ? Number(fiber) : null,
-          foodItemId: foodItemId || null,
-          isQuickAdd: Boolean(isQuickAdd),
+          mealId: resolvedMeal.id,
+          name: data.name,
+          amount: data.amount,
+          unit: data.unit,
+          calories: data.calories,
+          protein: data.protein,
+          carbs: data.carbs,
+          fat: data.fat,
+          fiber: data.fiber ?? null,
+          foodItemId: data.foodItemId ?? null,
+          isQuickAdd: Boolean(data.isQuickAdd),
         },
       });
 
-      // Sincronizar DailyLog
-      if (date) {
-        await syncDailyLogFromMeals(date);
-      }
+      // Sincroniza sempre usando a data autoritativa do registro Meal no banco
+      await syncDailyLogFromMeals(resolvedMeal.date);
 
-      return NextResponse.json({ item });
+      return NextResponse.json({ item }, { status: 201 });
     }
 
-    // Ação 3: Adicionar múltiplos itens em lote (ex: Visão Computacional IA)
-    if (action === 'add_items_batch') {
-      const { mealId, date, items } = body;
-
-      if (!mealId || !Array.isArray(items) || items.length === 0) {
-        return NextResponse.json({ error: 'Lista de itens inválida.' }, { status: 400 });
+    // Ação 3: Adicionar múltiplos itens em lote (ex.: Visão Computacional IA)
+    if (data.action === 'add_items_batch') {
+      const resolvedMeal = await resolvePersistedMeal(data.mealId);
+      if (!resolvedMeal) {
+        return NextResponse.json({ error: 'Refeição não encontrada.' }, { status: 404 });
       }
 
-      interface BatchMealItemInput {
-        name?: string;
-        amount?: number;
-        unit?: string;
-        calories?: number;
-        protein?: number;
-        carbs?: number;
-        fat?: number;
-        fiber?: number | null;
-        foodItemId?: string | null;
-        isQuickAdd?: boolean;
-      }
-
-      const dataToInsert = (items as BatchMealItemInput[])
-        .filter((it) => it && typeof it.name === 'string' && it.name.trim().length > 0)
-        .map((it) => ({
-          mealId: String(mealId),
-          name: String(it.name).trim(),
-          amount: Number(it.amount) || 1,
-          unit: it.unit || 'g',
-          calories: Number(it.calories) || 0,
-          protein: Number(it.protein) || 0,
-          carbs: Number(it.carbs) || 0,
-          fat: Number(it.fat) || 0,
-          fiber: it.fiber !== undefined && it.fiber !== null ? Number(it.fiber) : null,
-          foodItemId: it.foodItemId || null,
-          isQuickAdd: Boolean(it.isQuickAdd),
-        }));
-
-      if (dataToInsert.length === 0) {
-        return NextResponse.json({ error: 'Nenhum item válido para inserir.' }, { status: 400 });
-      }
+      const dataToInsert = data.items.map((it) => ({
+        mealId: resolvedMeal.id,
+        name: it.name,
+        amount: it.amount,
+        unit: it.unit,
+        calories: it.calories,
+        protein: it.protein,
+        carbs: it.carbs,
+        fat: it.fat,
+        fiber: it.fiber ?? null,
+        foodItemId: it.foodItemId ?? null,
+        isQuickAdd: Boolean(it.isQuickAdd),
+      }));
 
       await prisma.mealItem.createMany({
         data: dataToInsert,
       });
 
-      if (date) {
-        await syncDailyLogFromMeals(date);
-      }
+      await syncDailyLogFromMeals(resolvedMeal.date);
 
-      return NextResponse.json({ success: true, count: dataToInsert.length });
+      return NextResponse.json({ success: true, count: dataToInsert.length }, { status: 201 });
     }
 
     return NextResponse.json({ error: 'Ação inválida.' }, { status: 400 });
   } catch (err: unknown) {
     console.error('[api/meals POST] Erro:', err);
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Erro ao processar refeição.' },
-      { status: 500 }
-    );
+    return NextResponse.json({ error: 'Erro ao processar refeição.' }, { status: 500 });
   }
 }

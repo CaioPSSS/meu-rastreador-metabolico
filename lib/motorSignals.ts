@@ -1,6 +1,12 @@
 import { DailyLog, UserSettings } from '@prisma/client';
-import { calculateEWMATrend, EXERCISE_EATBACK_FACTOR } from './metabolicAlgo';
-import { getDaysAgoLocalISODate } from './dateUtils';
+import {
+  ENERGY_PER_KG_TISSUE,
+  EXERCISE_EATBACK_FACTOR,
+  calculateEWMATrend,
+  deduplicateAndSortLogs,
+  recalculateAdaptiveTarget,
+} from './metabolicAlgo';
+import { getLocalISODate, getWindowStartISODate } from './dateUtils';
 import {
   AdherenceTier,
   LoggingMode,
@@ -18,21 +24,25 @@ import {
 export type ConfidenceLevel = 'high' | 'medium' | 'low';
 
 export interface MotorSignals {
-  tdeeEmpirical: number | null;
+  tdeeEmpirical: number | null;       // TDEE BASE empírico (compatível com meta base + 65% eat-back)
+  tdeeTotalEmpirical: number | null;  // TDEE TOTAL empírico (incluindo gasto de exercício)
+  recommendedBaseTarget: number | null; // Proposta determinística do núcleo metabólico unificado
   weightTrendKgPerWeek: number | null;
-  avgCaloriesIn: number | null;
-  calorieCompliance: number;   // % de dias com consumo dentro de ±150 kcal da meta ajustada com exercício
+  avgCaloriesIn: number | null;       // Média 1/N sem viés MNAR
+  intakeUncertaintyKcal: number | null; // Incerteza propagada σ_I da média (kcal/dia)
+  calorieCompliance: number;          // % de dias com consumo dentro de ±150 kcal da meta ajustada com exercício
   avgProteinPerKg: number | null;
   weightEntriesCount: number;
   calorieEntriesCount: number;
-  effectiveCalorieDays: number; // Soma ponderada dos pesos de confiabilidade (1.0 / 0.75 / 0.65 / 0.40)
-  exactDaysCount: number;       // Dias 100% pesados (loggingMode === 'tracked') com calorias
-  estimatedDaysCount: number;   // Dias parciais completados + recordatório IA + escala rápida
+  effectiveCalorieDays: number;       // Soma ponderada dos pesos de confiabilidade (1.0 / 0.75 / 0.65 / 0.40)
+  exactDaysCount: number;             // Dias 100% pesados (loggingMode === 'tracked') com calorias
+  estimatedDaysCount: number;         // Dias parciais completados + recordatório IA + escala rápida
   loggingModeCounts: Record<LoggingMode, number>;
   adherenceBreakdown: Partial<Record<AdherenceTier, number>>;
-  avgExerciseBurn: number | null;   // Média de kcal gastas em dias de treino
-  trainingDaysCount: number;        // Quantidade de dias de treino nos últimos 14 dias
-  confidence: ConfidenceLevel; // Determinístico — baseado em qualidade e ponderação dos dados
+  avgExerciseBurn: number | null;     // Média de kcal gastas em dias de treino
+  avgExerciseEatback: number | null;  // Bônus médio de eat-back (65%) nos dias com registro calórico
+  trainingDaysCount: number;          // Quantidade de dias de treino nos últimos 14 dias
+  confidence: ConfidenceLevel;        // Determinístico — baseado em qualidade e ponderação dos dados
 }
 
 export interface WeekSummary {
@@ -61,45 +71,70 @@ function safeAvg(values: number[]): number | null {
   return values.reduce((s, v) => s + v, 0) / values.length;
 }
 
-function weightedAvg(entries: Array<{ value: number; weight: number }>): number | null {
-  const totalWeight = entries.reduce((sum, e) => sum + e.weight, 0);
-  if (totalWeight <= 0) return null;
-  const weightedSum = entries.reduce((sum, e) => sum + e.value * e.weight, 0);
-  return weightedSum / totalWeight;
+/**
+ * Estima o desvio-padrão (σ_d) diário em kcal para propagação de incerteza
+ * da média de ingestão σ_I = (1/N) * sqrt(sum(σ_d^2)).
+ */
+function estimateDayIntakeSigma(log: DailyLog): number {
+  const cal = log.caloriesConsumed ?? 0;
+  if (
+    typeof log.retrospectiveCaloriesMin === 'number' &&
+    typeof log.retrospectiveCaloriesMax === 'number' &&
+    Number.isFinite(log.retrospectiveCaloriesMin) &&
+    Number.isFinite(log.retrospectiveCaloriesMax) &&
+    log.retrospectiveCaloriesMax >= log.retrospectiveCaloriesMin
+  ) {
+    // Aproximação: faixa [min, max] ≈ ±1.5σ → σ ≈ (max - min) / 3
+    return (log.retrospectiveCaloriesMax - log.retrospectiveCaloriesMin) / 3;
+  }
+
+  const mode = normalizeLoggingMode(log.loggingMode);
+  switch (mode) {
+    case 'tracked':
+      return cal * 0.04; // ~4% de incerteza intrínseca de tabela nutricional/pesagem
+    case 'partial_completed':
+      return cal * 0.1;
+    case 'retrospective_recall':
+      return cal * 0.14;
+    case 'retrospective_scale':
+      return cal * 0.2;
+    default:
+      return 0;
+  }
 }
 
 // ---------------------------------------------------------------------------
 // computeMotorSignals
 //
-// Calcula os sinais que alimentam a IA árbitro. Toda a confiança é determinada
-// AQUI, com base em contagens objetivas e ponderação por qualidade de registro
-// (a IA não autoavalia sua própria confiança).
+// Calcula os sinais determinísticos que alimentam a IA Árbitro (Portão Único).
 //
-// Pesos de confiabilidade por tipo de dia:
-//   tracked:              1.00
-//   partial_completed:    0.75
-//   retrospective_recall: 0.65
-//   retrospective_scale:  0.40
-//   untracked:            0.00
-//
-// Regras de confidence (janela de 14 dias):
-//   HIGH:   >= 10 dias efetivos E >= 7 dias exatos E >= 6 pesagens
-//   MEDIUM: >= 7  dias efetivos E >= 4 dias exatos E >= 4 pesagens
-//   LOW:    abaixo do mínimo → IA não é chamada, meta mantida com segurança
+// Melhorias da Onda 1:
+//   - Janela inclusiva exata de 14 dias corridos em America/Sao_Paulo (hoje-13..hoje)
+//   - Média uniforme 1/N na ingestão (elimina viés MNAR!) + propagação de σ_I
+//   - TDEE Base empírico subtrai avgExerciseEatback (elimina dupla contagem +0,80·E)
+//   - Densidade unificada 7700 kcal/kg (elimina viés 6200/7700)
+//   - EWMA temporal α(Δt) (elimina atenuação em pesagens esparsas)
+//   - Guardas rigorosos contra NaN, pesos <= 0 e duplicatas
 // ---------------------------------------------------------------------------
 export function computeMotorSignals(
   logs: DailyLog[],
   settings: UserSettings,
+  now: Date = new Date(),
 ): MotorSignals {
-  const fourteenDaysAgoIso = getDaysAgoLocalISODate(14);
+  const windowStart14 = getWindowStartISODate(14, now);
+  const windowStart21 = getWindowStartISODate(21, now);
 
-  const sorted = [...logs].sort((a, b) => a.date.localeCompare(b.date));
-  const last14 = sorted.filter((l) => l.date >= fourteenDaysAgoIso);
-  const last21 = sorted.slice(-21);
+  const sorted = deduplicateAndSortLogs(logs);
+  const last14 = sorted.filter((l) => l.date >= windowStart14);
+  const last21 = sorted.filter((l) => l.date >= windowStart21);
 
-  const recentWeights = last14.filter((l) => l.weight !== null);
+  const recentWeights = last14.filter(
+    (l) => typeof l.weight === 'number' && Number.isFinite(l.weight) && l.weight > 0,
+  );
   const recentCalLogs = last14.filter((l) => {
-    if (l.caloriesConsumed === null) return false;
+    if (typeof l.caloriesConsumed !== 'number' || !Number.isFinite(l.caloriesConsumed) || l.caloriesConsumed < 0) {
+      return false;
+    }
     return getLoggingModeWeight(l.loggingMode, true) > 0;
   });
 
@@ -119,8 +154,12 @@ export function computeMotorSignals(
 
   for (const log of last14) {
     const mode = normalizeLoggingMode(log.loggingMode);
-    const hasCal = log.caloriesConsumed !== null;
-    if (hasCal) {
+    const hasCal =
+      typeof log.caloriesConsumed === 'number' &&
+      Number.isFinite(log.caloriesConsumed) &&
+      log.caloriesConsumed >= 0;
+
+    if (hasCal && getLoggingModeWeight(mode, true) > 0) {
       loggingModeCounts[mode] += 1;
       const w = getLoggingModeWeight(mode, true);
       effectiveCalorieDaysRaw += w;
@@ -151,12 +190,14 @@ export function computeMotorSignals(
     confidence = 'medium';
   }
 
-  // Com dados insuficientes, retornar apenas os contadores e distribuição
   if (confidence === 'low') {
     return {
       tdeeEmpirical: null,
+      tdeeTotalEmpirical: null,
+      recommendedBaseTarget: null,
       weightTrendKgPerWeek: null,
       avgCaloriesIn: null,
+      intakeUncertaintyKcal: null,
       calorieCompliance: 0,
       avgProteinPerKg: null,
       weightEntriesCount,
@@ -167,63 +208,93 @@ export function computeMotorSignals(
       loggingModeCounts,
       adherenceBreakdown,
       avgExerciseBurn: null,
+      avgExerciseEatback: null,
       trainingDaysCount: 0,
       confidence,
     };
   }
 
-  // Tendência de peso via EWMA (janela de 21 dias para mais estabilidade)
+  // Tendência de peso via EWMA temporal (janela de 21 dias corridos)
   const { trendKgPerDay } = calculateEWMATrend(last21);
   const weightTrendKgPerWeek = parseFloat((trendKgPerDay * 7).toFixed(3));
 
-  // Média PONDERADA de calorias consumidas (sem clamping artificial na ingestão diária)
-  const weightedCalEntries = recentCalLogs.map((l) => ({
-    value: l.caloriesConsumed as number,
-    weight: getLoggingModeWeight(l.loggingMode, true),
-  }));
-  const avgCaloriesIn = weightedAvg(weightedCalEntries);
+  // Média uniforme 1/N de calorias consumidas (zero viés MNAR)
+  const calValues = recentCalLogs.map((l) => l.caloriesConsumed as number);
+  const avgCaloriesIn = safeAvg(calValues);
 
-  // Dados de exercício para contexto da IA árbitro e TDEE empírico
+  // Incerteza propagada da média σ_I = (1/N) * sqrt(sum(σ_d^2))
+  const sumSigmaSq = recentCalLogs.reduce((acc, l) => {
+    const s = estimateDayIntakeSigma(l);
+    return acc + s * s;
+  }, 0);
+  const intakeUncertaintyKcal =
+    recentCalLogs.length > 0
+      ? Math.round(Math.sqrt(sumSigmaSq) / recentCalLogs.length)
+      : null;
+
+  // Dados de exercício e eat-back médio (65%)
   const trainingLogs = last14.filter(
-    (l) => l.caloriesBurned && l.caloriesBurned > 0 && l.trainingType !== 'Descanso'
+    (l) =>
+      typeof l.caloriesBurned === 'number' &&
+      Number.isFinite(l.caloriesBurned) &&
+      l.caloriesBurned > 0 &&
+      l.trainingType !== 'Descanso',
   );
   const trainingDaysCount = trainingLogs.length;
   const exerciseBurnValues = trainingLogs.map((l) => l.caloriesBurned as number);
   const avgExerciseBurn = safeAvg(exerciseBurnValues);
 
-  const totalExerciseCalories = exerciseBurnValues.reduce((s, v) => s + v, 0);
-  const avgExerciseBoost = (totalExerciseCalories / Math.max(1, last14.length)) * 0.15;
+  const avgExerciseEatback = safeAvg(
+    recentCalLogs.map((l) => {
+      const burned =
+        typeof l.caloriesBurned === 'number' && Number.isFinite(l.caloriesBurned) && l.caloriesBurned > 0
+          ? l.caloriesBurned
+          : 0;
+      return Math.round(burned * EXERCISE_EATBACK_FACTOR);
+    }),
+  );
 
-  // TDEE empírico: avgCalPonderada - (trendKgPerDay × 6200 kcal/kg de tecido misto) + boost direcional de exercício
-  const ENERGY_PER_KG_MIXED = 6200;
-  const tdeeEmpirical = avgCaloriesIn !== null
-    ? Math.round(avgCaloriesIn - trendKgPerDay * ENERGY_PER_KG_MIXED + avgExerciseBoost)
-    : null;
+  // TDEE Total empírico e TDEE Base empírico (compatível com meta base + 65% eat-back)
+  const tdeeTotalEmpirical =
+    avgCaloriesIn !== null && Number.isFinite(avgCaloriesIn - trendKgPerDay * ENERGY_PER_KG_TISSUE)
+      ? Math.round(avgCaloriesIn - trendKgPerDay * ENERGY_PER_KG_TISSUE)
+      : null;
+
+  const tdeeEmpirical =
+    tdeeTotalEmpirical !== null
+      ? Math.round(tdeeTotalEmpirical - (avgExerciseEatback ?? 0))
+      : null;
+
+  // Proposta determinística do motor unificado para supervisão pela IA Árbitro
+  const recommendedBaseTarget = recalculateAdaptiveTarget(sorted, [settings], now);
 
   // Compliance calórico: % de dias dentro de ±150 kcal da meta diária ajustada com eat-back (65%)
-  // Dias explicitamente marcados como fuga alimentar (minor_deviation / off_diet / binge) contam fora do compliance.
   const baseTarget = settings.currentCalorieTarget;
   const compliantDays = recentCalLogs.filter((l) => {
     if (isOffDietTier(l.adherenceTier)) return false;
-    const dayBonus = Math.round((l.caloriesBurned || 0) * EXERCISE_EATBACK_FACTOR);
+    const burned =
+      typeof l.caloriesBurned === 'number' && Number.isFinite(l.caloriesBurned) && l.caloriesBurned > 0
+        ? l.caloriesBurned
+        : 0;
+    const dayBonus = Math.round(burned * EXERCISE_EATBACK_FACTOR);
     const effectiveDayTarget = baseTarget + dayBonus;
     return Math.abs((l.caloriesConsumed as number) - effectiveDayTarget) <= 150;
   }).length;
-  const calorieCompliance = recentCalLogs.length > 0
-    ? Math.round((compliantDays / recentCalLogs.length) * 100)
-    : 0;
+  const calorieCompliance =
+    recentCalLogs.length > 0 ? Math.round((compliantDays / recentCalLogs.length) * 100) : 0;
 
-  // Proteína média PONDERADA por kg de peso
-  const weightedProteinEntries = last14
-    .filter((l) => l.proteinConsumed !== null && getLoggingModeWeight(l.loggingMode, true) > 0)
-    .map((l) => ({
-      value: l.proteinConsumed as number,
-      weight: getLoggingModeWeight(l.loggingMode, true),
-    }));
-  const weightValues = last14
-    .filter((l) => l.weight !== null)
-    .map((l) => l.weight as number);
-  const avgProtein = weightedAvg(weightedProteinEntries);
+  // Proteína média uniforme 1/N por kg de peso
+  const proteinValues = last14
+    .filter(
+      (l) =>
+        typeof l.proteinConsumed === 'number' &&
+        Number.isFinite(l.proteinConsumed) &&
+        l.proteinConsumed >= 0 &&
+        getLoggingModeWeight(l.loggingMode, true) > 0,
+    )
+    .map((l) => l.proteinConsumed as number);
+  const weightValues = recentWeights.map((l) => l.weight as number);
+  const avgProtein = safeAvg(proteinValues);
   const avgWeight = safeAvg(weightValues);
   const avgProteinPerKg =
     avgProtein !== null && avgWeight !== null && avgWeight > 0
@@ -232,8 +303,11 @@ export function computeMotorSignals(
 
   return {
     tdeeEmpirical,
+    tdeeTotalEmpirical,
+    recommendedBaseTarget,
     weightTrendKgPerWeek,
     avgCaloriesIn: avgCaloriesIn !== null ? Math.round(avgCaloriesIn) : null,
+    intakeUncertaintyKcal,
     calorieCompliance,
     avgProteinPerKg,
     weightEntriesCount,
@@ -244,6 +318,7 @@ export function computeMotorSignals(
     loggingModeCounts,
     adherenceBreakdown,
     avgExerciseBurn: avgExerciseBurn !== null ? Math.round(avgExerciseBurn) : null,
+    avgExerciseEatback: avgExerciseEatback !== null ? Math.round(avgExerciseEatback) : null,
     trainingDaysCount,
     confidence,
   };
@@ -252,34 +327,50 @@ export function computeMotorSignals(
 // ---------------------------------------------------------------------------
 // buildWeekSummary
 //
-// Cria o snapshot semanal que é armazenado em AiReport.weekSummary
-// e passado como contexto histórico para o próximo ciclo de IA.
+// Cria o snapshot semanal (janela exata de 7 dias corridos em BRT) armazenado
+// em AiReport.weekSummary e passado como contexto histórico ao próximo ciclo.
 // ---------------------------------------------------------------------------
 export function buildWeekSummary(
   logs: DailyLog[],
   signals: MotorSignals,
+  now: Date = new Date(),
 ): WeekSummary {
-  const sorted = [...logs].sort((a, b) => a.date.localeCompare(b.date));
-  const last7 = sorted.slice(-7);
+  const windowStart7 = getWindowStartISODate(7, now);
+  const sorted = deduplicateAndSortLogs(logs);
+  const last7 = sorted.filter((l) => l.date >= windowStart7);
 
-  const sleepValues = last7.filter((l) => l.sleepHours !== null).map((l) => l.sleepHours as number);
-  const waterValues = last7.filter((l) => l.waterIntake !== null).map((l) => l.waterIntake as number);
-  const stressValues = last7.filter((l) => l.stressLevel !== null).map((l) => l.stressLevel as number);
-  const weightedCalValues = last7
-    .filter((l) => l.caloriesConsumed !== null && getLoggingModeWeight(l.loggingMode, true) > 0)
-    .map((l) => ({
-      value: l.caloriesConsumed as number,
-      weight: getLoggingModeWeight(l.loggingMode, true),
-    }));
-  const weightedProteinValues = last7
-    .filter((l) => l.proteinConsumed !== null && getLoggingModeWeight(l.loggingMode, true) > 0)
-    .map((l) => ({
-      value: l.proteinConsumed as number,
-      weight: getLoggingModeWeight(l.loggingMode, true),
-    }));
-  const weightValues = last7.filter((l) => l.weight !== null).map((l) => l.weight as number);
+  const sleepValues = last7
+    .map((l) => l.sleepHours)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  const waterValues = last7
+    .map((l) => l.waterIntake)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+  const stressValues = last7
+    .map((l) => l.stressLevel)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 1);
+  const calValues = last7
+    .filter(
+      (l) =>
+        typeof l.caloriesConsumed === 'number' &&
+        Number.isFinite(l.caloriesConsumed) &&
+        l.caloriesConsumed >= 0 &&
+        getLoggingModeWeight(l.loggingMode, true) > 0,
+    )
+    .map((l) => l.caloriesConsumed as number);
+  const proteinValues = last7
+    .filter(
+      (l) =>
+        typeof l.proteinConsumed === 'number' &&
+        Number.isFinite(l.proteinConsumed) &&
+        l.proteinConsumed >= 0 &&
+        getLoggingModeWeight(l.loggingMode, true) > 0,
+    )
+    .map((l) => l.proteinConsumed as number);
+  const weightValues = last7
+    .map((l) => l.weight)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
 
-  const avgProtein = weightedAvg(weightedProteinValues);
+  const avgProtein = safeAvg(proteinValues);
   const avgWeight = safeAvg(weightValues);
   const avgProteinPerKg =
     avgProtein !== null && avgWeight !== null && avgWeight > 0
@@ -292,11 +383,11 @@ export function buildWeekSummary(
   }
 
   const fmt = (v: number | null, decimals = 1) =>
-    v !== null ? parseFloat(v.toFixed(decimals)) : null;
+    v !== null && Number.isFinite(v) ? parseFloat(v.toFixed(decimals)) : null;
 
   return {
-    weekOf: last7[0]?.date ?? getDaysAgoLocalISODate(0),
-    avgCalories: fmt(weightedAvg(weightedCalValues), 0),
+    weekOf: last7[0]?.date ?? getLocalISODate(now),
+    avgCalories: fmt(safeAvg(calValues), 0),
     avgProteinG: fmt(avgProtein, 1),
     avgProteinPerKg,
     avgSleepHours: fmt(safeAvg(sleepValues), 1),

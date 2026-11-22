@@ -1,17 +1,14 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { generateInsights, recalculateAdaptiveTarget, shouldRecalculate } from '@/lib/metabolicAlgo';
+import { generateInsights } from '@/lib/metabolicAlgo';
 import { syncDailyLogFromMeals } from '@/lib/mealSync';
-import { isRecentLocalISODate } from '@/lib/dateUtils';
+import { requireApiAuth } from '@/lib/auth';
+import { dailyLogPostSchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
 
-function parseOptionalNumber(val: unknown): number | null | undefined {
-  if (val === undefined) return undefined;
-  if (val === null || val === '') return null;
-  const num = Number(val);
-  return Number.isFinite(num) ? num : null;
-}
+export async function GET(request: NextRequest) {
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
 
-export async function GET() {
   try {
     const logs = await prisma.dailyLog.findMany({
       orderBy: { date: 'desc' },
@@ -28,85 +25,71 @@ export async function GET() {
   }
 }
 
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
+
+  const json = await parseJsonBody(request);
+  if (!json.ok) return json.response;
+
+  const parsed = dailyLogPostSchema.safeParse(json.data);
+  if (!parsed.success) {
+    return zodErrorResponse(parsed.error);
+  }
+
+  const {
+    date,
+    weight,
+    caloriesBurned,
+    trainingType,
+    sleepHours,
+    waterIntake,
+    stressLevel,
+    mood,
+    waistCircumference,
+  } = parsed.data;
+
   try {
-    const body = await request.json();
-    const {
-      date,
-      weight,
-      caloriesBurned,
-      trainingType,
-      sleepHours,
-      waterIntake,
-      stressLevel,
-      mood,
-      waistCircumference,
-    } = body;
-
-    if (!date || typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      return NextResponse.json({ error: 'Data inválida (formato esperado: YYYY-MM-DD).' }, { status: 400 });
-    }
-
-    const parsedWeight = parseOptionalNumber(weight);
-    const parsedCaloriesBurned = parseOptionalNumber(caloriesBurned);
-    const parsedSleepHours = parseOptionalNumber(sleepHours);
-    const parsedWaterIntake = parseOptionalNumber(waterIntake);
-    const parsedStressLevel = parseOptionalNumber(stressLevel);
-    const parsedWaist = parseOptionalNumber(waistCircumference);
+    const roundedCaloriesBurned =
+      caloriesBurned !== undefined && caloriesBurned !== null
+        ? Math.round(caloriesBurned)
+        : caloriesBurned;
+    const roundedWaterIntake =
+      waterIntake !== undefined && waterIntake !== null
+        ? Math.round(waterIntake)
+        : waterIntake;
+    const roundedStressLevel =
+      stressLevel !== undefined && stressLevel !== null
+        ? Math.round(stressLevel)
+        : stressLevel;
 
     await prisma.dailyLog.upsert({
       where: { date },
       update: {
-        weight: parsedWeight,
-        caloriesBurned: parsedCaloriesBurned !== undefined && parsedCaloriesBurned !== null ? Math.round(parsedCaloriesBurned) : parsedCaloriesBurned,
-        trainingType: trainingType !== undefined ? (trainingType || 'Descanso') : undefined,
-        sleepHours: parsedSleepHours,
-        waterIntake: parsedWaterIntake,
-        stressLevel: parsedStressLevel !== undefined && parsedStressLevel !== null ? Math.round(parsedStressLevel) : parsedStressLevel,
-        mood: mood !== undefined ? (mood || null) : undefined,
-        waistCircumference: parsedWaist,
+        ...(weight !== undefined ? { weight } : {}),
+        ...(roundedCaloriesBurned !== undefined ? { caloriesBurned: roundedCaloriesBurned } : {}),
+        ...(trainingType !== undefined ? { trainingType } : {}),
+        ...(sleepHours !== undefined ? { sleepHours } : {}),
+        ...(roundedWaterIntake !== undefined ? { waterIntake: roundedWaterIntake } : {}),
+        ...(roundedStressLevel !== undefined ? { stressLevel: roundedStressLevel } : {}),
+        ...(mood !== undefined ? { mood } : {}),
+        ...(waistCircumference !== undefined ? { waistCircumference } : {}),
       },
       create: {
         date,
-        weight: parsedWeight ?? null,
-        caloriesBurned: parsedCaloriesBurned != null ? Math.round(parsedCaloriesBurned) : null,
-        trainingType: trainingType || 'Descanso',
-        sleepHours: parsedSleepHours ?? null,
-        waterIntake: parsedWaterIntake ?? null,
-        stressLevel: parsedStressLevel != null ? Math.round(parsedStressLevel) : null,
-        mood: mood || null,
-        waistCircumference: parsedWaist ?? null,
+        weight: weight ?? null,
+        caloriesBurned: roundedCaloriesBurned ?? null,
+        trainingType: trainingType ?? 'Descanso',
+        sleepHours: sleepHours ?? null,
+        waterIntake: roundedWaterIntake ?? null,
+        stressLevel: roundedStressLevel ?? null,
+        mood: mood ?? null,
+        waistCircumference: waistCircumference ?? null,
       },
     });
 
-    // Sincroniza calorias e proteínas calculadas a partir das refeições do dia
+    // Sincroniza calorias e proteínas das refeições (sem disparar recálculo de meta — Portão Semanal Único)
     await syncDailyLogFromMeals(date);
-
-    const allLogsForCalculation = await prisma.dailyLog.findMany({
-      orderBy: { date: 'desc' },
-      take: 21,
-    });
-
-    const settings = await prisma.userSettings.findMany();
-
-    // Gate semanal: só recalcula a meta se passaram >= 7 dias e há >= 4 pesagens.
-    // IMPORTANTE: Só dispara recálculo se o log salvo é de hoje ou ontem no fuso de Brasília.
-    if (isRecentLocalISODate(date) && allLogsForCalculation.length >= 14 && settings.length > 0) {
-      const gate = shouldRecalculate(settings[0], allLogsForCalculation);
-
-      if (gate.allowed) {
-        const newTarget = recalculateAdaptiveTarget(allLogsForCalculation, settings);
-        await prisma.userSettings.update({
-          where: { id: 'singleton' },
-          data: {
-            currentCalorieTarget: newTarget,
-            previousCalorieTarget: settings[0].currentCalorieTarget,
-            lastRecalcAt: new Date(),
-            recalcReason: gate.reason,
-          },
-        });
-      }
-    }
 
     return NextResponse.json({ success: true });
   } catch (error) {

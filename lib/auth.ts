@@ -1,110 +1,141 @@
 import crypto from 'crypto';
-import type { NextRequest } from 'next/server';
+import { NextResponse, type NextRequest } from 'next/server';
 
 export const SESSION_COOKIE_NAME = 'mt_session';
 export const SESSION_DURATION_SECONDS = 60 * 60 * 24 * 30; // 30 dias
 
+const DEV_FALLBACK_PASSWORD = '1234';
+const DEV_FALLBACK_TRAINER_SECRET = 'dev_sync_secret_metabolic';
+const DEV_FALLBACK_SIGNING_SECRET = 'metabolic-tracker-default-dev-secret-key';
+
+function isProduction(): boolean {
+  return process.env.NODE_ENV === 'production';
+}
+
+function getTrimmedEnv(key: string): string {
+  const val = process.env[key];
+  return val && val.trim().length > 0 ? val.trim() : '';
+}
+
 /**
- * Obtém a senha/PIN configurada para acesso ao sistema.
- * Prioriza APP_PASSWORD, com fallback para ECOSYSTEM_SYNC_SECRET ou CRON_SECRET.
- * Em ambiente de desenvolvimento local sem variáveis, usa '1234'.
+ * Obtém a senha/PIN configurada exclusivamente para acesso web do usuário.
+ * Isolada de CRON_SECRET e ECOSYSTEM_SYNC_SECRET (sem bleed cross-domain).
+ * Em desenvolvimento local sem APP_PASSWORD, utiliza '1234'.
+ * Em produção sem APP_PASSWORD, retorna string vazia (fail-closed).
  */
 export function getConfiguredPassword(): string {
-  const envPass =
-    process.env.APP_PASSWORD ||
-    process.env.ECOSYSTEM_SYNC_SECRET ||
-    process.env.CRON_SECRET;
+  const appPassword = getTrimmedEnv('APP_PASSWORD');
+  if (appPassword) return appPassword;
 
-  if (envPass && envPass.trim().length > 0) {
-    return envPass.trim();
-  }
-
-  if (process.env.NODE_ENV !== 'production') {
-    return '1234';
+  if (!isProduction()) {
+    return DEV_FALLBACK_PASSWORD;
   }
 
   return '';
 }
 
+/**
+ * Obtém o segredo de assinatura HMAC-SHA256 das sessões.
+ * Aceita SESSION_SECRET ou AUTH_SECRET (alias documentado).
+ * Em produção, NUNCA utiliza chave hardcoded de desenvolvimento: se não houver
+ * SESSION_SECRET/AUTH_SECRET explícito, deriva com separação de domínio a partir
+ * de APP_PASSWORD; se nada estiver configurado, retorna vazio (fail-closed).
+ */
 function getSigningSecret(): string {
-  return (
-    process.env.SESSION_SECRET ||
-    process.env.CRON_SECRET ||
-    process.env.ECOSYSTEM_SYNC_SECRET ||
-    process.env.APP_PASSWORD ||
-    'metabolic-tracker-default-dev-secret-key'
-  );
+  const explicit = getTrimmedEnv('SESSION_SECRET') || getTrimmedEnv('AUTH_SECRET');
+  if (explicit) return explicit;
+
+  const appPassword = getTrimmedEnv('APP_PASSWORD');
+  if (appPassword) {
+    return crypto
+      .createHmac('sha256', 'metabolic-tracker:session-signing-v1')
+      .update(appPassword)
+      .digest('hex');
+  }
+
+  if (!isProduction()) {
+    return DEV_FALLBACK_SIGNING_SECRET;
+  }
+
+  return '';
 }
 
 /**
- * Comparação em tempo constante para evitar ataques de timing.
+ * Comparação em tempo constante imune a ataques de timing e vazamento de tamanho:
+ * compara o hash SHA-256 de ambas as strings (sempre 32 bytes).
  */
 export function safeCompare(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) {
-    // Executa comparação dummy do mesmo tamanho para manter tempo constante
-    crypto.timingSafeEqual(bufA, bufA);
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
+  const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }
 
 /**
- * Verifica se a senha ou token informado pelo usuário é válido.
+ * Extrai estritamente o token de um cabeçalho "Authorization: Bearer <token>".
+ */
+function extractStrictBearerToken(request: NextRequest): string {
+  const authHeader = request.headers.get('authorization');
+  if (!authHeader) return '';
+  const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
+  return match ? match[1] : '';
+}
+
+/**
+ * Verifica se a senha informada pelo usuário corresponde à APP_PASSWORD configurada.
  */
 export function verifyPassword(input: string): boolean {
   const trimmed = input.trim();
   if (!trimmed) return false;
 
-  const validPasswords = [
-    process.env.APP_PASSWORD,
-    process.env.ECOSYSTEM_SYNC_SECRET,
-    process.env.CRON_SECRET,
-    ...(process.env.NODE_ENV !== 'production' ? ['1234'] : []),
-  ]
-    .filter((v): v is string => Boolean(v && v.trim().length > 0))
-    .map((v) => v.trim());
+  const expected = getConfiguredPassword();
+  if (!expected) return false;
 
-  if (validPasswords.length === 0) {
-    // Se nenhuma variável de senha foi configurada no ambiente de produção,
-    // não bloquear o usuário até que ele defina APP_PASSWORD.
-    return false;
-  }
-
-  return validPasswords.some((valid) => safeCompare(trimmed, valid));
+  return safeCompare(trimmed, expected);
 }
 
 /**
- * Indica se o ambiente possui alguma credencial de proteção configurada.
+ * Indica se o ambiente possui autenticação web configurada (e segredo de assinatura disponível).
  */
 export function isAuthConfigured(): boolean {
-  return Boolean(getConfiguredPassword());
+  return Boolean(getConfiguredPassword() && getSigningSecret());
 }
 
 /**
  * Cria um token de sessão stateless assinado com HMAC-SHA256.
+ * Lança erro em produção se não houver segredo de assinatura configurado.
  */
 export function createSessionToken(): string {
-  const exp = Math.floor(Date.now() / 1000) + SESSION_DURATION_SECONDS;
-  const payload = Buffer.from(JSON.stringify({ role: 'owner', exp })).toString('base64url');
+  const secret = getSigningSecret();
+  if (!secret) {
+    throw new Error('Autenticação não configurada no servidor (defina APP_PASSWORD e SESSION_SECRET).');
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const exp = now + SESSION_DURATION_SECONDS;
+  const payload = Buffer.from(JSON.stringify({ role: 'owner', iat: now, exp })).toString('base64url');
   const signature = crypto
-    .createHmac('sha256', getSigningSecret())
+    .createHmac('sha256', secret)
     .update(payload)
     .digest('base64url');
   return `${payload}.${signature}`;
 }
 
 /**
- * Valida o token de sessão stateless e verifica a expiração.
+ * Valida o token de sessão stateless (exige exatamente 2 segmentos, assinatura válida,
+ * role === 'owner' e expiração dentro do TTL permitido).
  */
 export function verifySessionToken(token: string | undefined | null): boolean {
-  if (!token || !token.includes('.')) return false;
-  const [payload, signature] = token.split('.');
+  if (!token) return false;
+  const secret = getSigningSecret();
+  if (!secret) return false;
+
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, signature] = parts;
   if (!payload || !signature) return false;
 
   const expectedSignature = crypto
-    .createHmac('sha256', getSigningSecret())
+    .createHmac('sha256', secret)
     .update(payload)
     .digest('base64url');
 
@@ -114,55 +145,86 @@ export function verifySessionToken(token: string | undefined | null): boolean {
 
   try {
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
-      exp?: number;
+      role?: unknown;
+      exp?: unknown;
     };
-    if (typeof decoded.exp !== 'number') return false;
-    return decoded.exp > Math.floor(Date.now() / 1000);
+    if (decoded.role !== 'owner') return false;
+    if (typeof decoded.exp !== 'number' || !Number.isFinite(decoded.exp)) return false;
+
+    const now = Math.floor(Date.now() / 1000);
+    // Rejeita tokens expirados ou forjados com TTL acima do limite da aplicação
+    if (decoded.exp <= now || decoded.exp > now + SESSION_DURATION_SECONDS + 300) {
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
 }
 
 /**
- * Verifica se uma requisição possui sessão válida via Cookie ou Bearer Token.
+ * Verifica se uma requisição possui sessão válida via Cookie mt_session ou
+ * Authorization: Bearer <APP_PASSWORD>.
+ * FAIL-CLOSED em produção se as credenciais não estiverem configuradas.
  */
 export function isRequestAuthenticated(request: NextRequest): boolean {
-  // Se nenhuma credencial estiver configurada no servidor, permite acesso
-  if (!isAuthConfigured()) return true;
+  if (!isAuthConfigured()) {
+    return false;
+  }
 
   const cookieToken = request.cookies.get(SESSION_COOKIE_NAME)?.value;
   if (verifySessionToken(cookieToken)) {
     return true;
   }
 
-  const authHeader = request.headers.get('authorization');
-  if (authHeader) {
-    const bearerToken = authHeader.replace(/^Bearer\s+/i, '').trim();
-    if (bearerToken && verifyPassword(bearerToken)) {
-      return true;
-    }
+  const bearerToken = extractStrictBearerToken(request);
+  if (bearerToken && verifyPassword(bearerToken)) {
+    return true;
   }
 
   return false;
 }
 
 /**
- * Valida o token Bearer para rotas de integração do ecossistema (Personal Trainer).
- * Remove o segredo hardcoded de desenvolvimento em produção.
+ * Defesa em profundidade para Route Handlers de API protegidos por sessão.
+ * Retorna NextResponse 401 se não autenticado, ou null se autorizado.
+ */
+export function requireApiAuth(request: NextRequest): NextResponse | null {
+  if (!isRequestAuthenticated(request)) {
+    return NextResponse.json(
+      { error: 'Não autorizado. Faça login para continuar.' },
+      { status: 401 },
+    );
+  }
+  return null;
+}
+
+/**
+ * Valida estritamente o token Bearer para o Cron semanal (apenas CRON_SECRET).
+ */
+export function verifyCronToken(request: NextRequest): boolean {
+  const expected = getTrimmedEnv('CRON_SECRET');
+  if (!expected) return false;
+
+  const provided = extractStrictBearerToken(request);
+  if (!provided) return false;
+
+  return safeCompare(provided, expected);
+}
+
+/**
+ * Valida estritamente o token Bearer para rotas de integração do Personal Trainer
+ * (isolado exclusivamente em ECOSYSTEM_SYNC_SECRET; fallback dev somente fora de produção).
  */
 export function verifyTrainerToken(request: NextRequest): boolean {
-  const authHeader = request.headers.get('authorization');
-  const token = authHeader?.replace(/^Bearer\s+/i, '').trim();
-  if (!token) return false;
+  const provided = extractStrictBearerToken(request);
+  if (!provided) return false;
 
-  const allowedTokens = [
-    process.env.ECOSYSTEM_SYNC_SECRET,
-    process.env.CRON_SECRET,
-    process.env.APP_PASSWORD,
-    ...(process.env.NODE_ENV !== 'production' ? ['dev_sync_secret_metabolic'] : []),
-  ]
-    .filter((v): v is string => Boolean(v && v.trim().length > 0))
-    .map((v) => v.trim());
+  const expected =
+    getTrimmedEnv('ECOSYSTEM_SYNC_SECRET') ||
+    (!isProduction() ? DEV_FALLBACK_TRAINER_SECRET : '');
 
-  return allowedTokens.some((allowed) => safeCompare(token, allowed));
+  if (!expected) return false;
+
+  return safeCompare(provided, expected);
 }

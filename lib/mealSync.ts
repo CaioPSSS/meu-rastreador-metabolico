@@ -1,13 +1,15 @@
 import { Prisma } from '@prisma/client';
 import { prisma } from './prisma';
-import { isRecentLocalISODate } from './dateUtils';
-import { recalculateAdaptiveTarget, shouldRecalculate } from './metabolicAlgo';
 import { normalizeLoggingMode } from './retrospectiveConfig';
 
 /**
- * Recalcula o somatório de calorias e proteínas de todas as refeições de uma data,
- * sincroniza no DailyLog correspondente respeitando o loggingMode (pesado, parcial
- * completado ou retrospectivo puro) e verifica o gate semanal do motor adaptativo.
+ * Recalcula o somatório de calorias e proteínas de todas as refeições de uma data
+ * e sincroniza no DailyLog correspondente respeitando o loggingMode (pesado, parcial
+ * completado ou retrospectivo puro).
+ *
+ * NOTA ARQUITETURAL (Portão Semanal Único — AUD-P0-04):
+ * Esta função NÃO recalcula UserSettings.currentCalorieTarget nem atualiza lastRecalcAt.
+ * A autoridade de ajuste de meta pertence exclusivamente ao ciclo semanal (Cron / Árbitro).
  */
 export async function syncDailyLogFromMeals(
   date: string,
@@ -40,6 +42,8 @@ export async function syncDailyLogFromMeals(
   let finalCalories: number | null = roundedTrackedCalories;
   let finalProtein: number | null = roundedTrackedProtein;
   let nextLoggingMode = existingMode;
+  let nextMinCalories: number | null | undefined = undefined;
+  let nextMaxCalories: number | null | undefined = undefined;
   let clearRetrospective = false;
 
   if (existingMode === 'partial_completed' && existingLog) {
@@ -48,6 +52,12 @@ export async function syncDailyLogFromMeals(
     const retroProt = existingLog.retrospectiveProtein ?? 0;
     finalCalories = (roundedTrackedCalories ?? 0) + retroCal;
     finalProtein = (roundedTrackedProtein ?? 0) + retroProt;
+
+    // Atualiza faixa min/max de forma consistente com a parcela pesada atual
+    const trackedBase = roundedTrackedCalories ?? 0;
+    nextMinCalories = trackedBase + Math.max(0, Math.round(retroCal * 0.85));
+    nextMaxCalories = trackedBase + Math.round(retroCal * 1.15);
+
     // Se todos os itens pesados foram removidos, o dia passa a ser retrospectivo puro
     if (!hasItems) {
       nextLoggingMode = existingLog.recallText ? 'retrospective_recall' : 'retrospective_scale';
@@ -76,6 +86,8 @@ export async function syncDailyLogFromMeals(
       caloriesConsumed: finalCalories,
       proteinConsumed: finalProtein,
       loggingMode: nextLoggingMode,
+      ...(nextMinCalories !== undefined ? { retrospectiveCaloriesMin: nextMinCalories } : {}),
+      ...(nextMaxCalories !== undefined ? { retrospectiveCaloriesMax: nextMaxCalories } : {}),
       ...(clearRetrospective
         ? {
             adherenceTier: null,
@@ -97,30 +109,6 @@ export async function syncDailyLogFromMeals(
       trainingType: 'Descanso',
     },
   });
-
-  // Se o dia sincronizado é hoje ou ontem, verifica se o gate semanal permite recalcular a meta
-  if (isRecentLocalISODate(date)) {
-    const [allLogs, settings] = await Promise.all([
-      prisma.dailyLog.findMany({ orderBy: { date: 'desc' }, take: 21 }),
-      prisma.userSettings.findMany(),
-    ]);
-
-    if (allLogs.length >= 14 && settings.length > 0) {
-      const gate = shouldRecalculate(settings[0], allLogs);
-      if (gate.allowed) {
-        const newTarget = recalculateAdaptiveTarget(allLogs, settings);
-        await prisma.userSettings.update({
-          where: { id: 'singleton' },
-          data: {
-            currentCalorieTarget: newTarget,
-            previousCalorieTarget: settings[0].currentCalorieTarget,
-            lastRecalcAt: new Date(),
-            recalcReason: gate.reason,
-          },
-        });
-      }
-    }
-  }
 
   return {
     totalCalories: finalCalories ?? 0,

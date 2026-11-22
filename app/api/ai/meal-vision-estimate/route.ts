@@ -1,39 +1,42 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { estimateMealFromVision } from '@/lib/ai/mealVisionEstimate';
+import { requireApiAuth } from '@/lib/auth';
+import { imageAiPostSchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
 
 export const maxDuration = 60;
 
 export async function POST(request: NextRequest) {
-  try {
-    const body = await request.json();
-    const { image, userContext, mealName } = body;
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
 
-    if (!image || typeof image !== 'string') {
-      return NextResponse.json(
-        { error: 'Imagem em base64 não fornecida.' },
-        { status: 400 }
-      );
-    }
+  const json = await parseJsonBody(request);
+  if (!json.ok) return json.response;
 
-    if (image.length > 4_500_000) {
+  const parsed = imageAiPostSchema.safeParse(json.data);
+  if (!parsed.success) {
+    const isTooBig = parsed.error.issues.some((i) => i.code === 'too_big' && i.path[0] === 'image');
+    if (isTooBig) {
       return NextResponse.json(
         { error: 'Imagem muito grande. Reduza a resolução ou envie uma foto menor.' },
-        { status: 413 }
+        { status: 413 },
       );
     }
+    return zodErrorResponse(parsed.error);
+  }
 
+  try {
     const estimation = await estimateMealFromVision(
-      image,
-      userContext ? String(userContext).trim() : undefined,
-      mealName ? String(mealName).trim() : undefined
+      parsed.data.image,
+      parsed.data.userContext,
+      parsed.data.mealName,
     );
 
     return NextResponse.json({ success: true, data: estimation });
   } catch (err: unknown) {
     console.error('[api/ai/meal-vision-estimate] Erro:', err);
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Falha ao estimar refeição por foto.' },
-      { status: 500 }
+      { error: 'Não foi possível estimar a refeição por visão computacional. Tente outra foto ou insira manualmente.' },
+      { status: 500 },
     );
   }
 }

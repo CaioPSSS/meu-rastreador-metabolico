@@ -18,12 +18,12 @@ export function proxy(request: NextRequest) {
 
   const isAuthenticated = isRequestAuthenticated(request);
 
-  // Proteção das demais rotas /api/*
+  // Proteção obrigatória de todas as rotas /api/* (independentemente de sufixo/extensão)
   if (pathname.startsWith('/api/')) {
     if (!isAuthenticated) {
       return NextResponse.json(
         { error: 'Não autorizado. Faça login para continuar.' },
-        { status: 401 }
+        { status: 401 },
       );
     }
     return NextResponse.next();
@@ -46,7 +46,9 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
+  // Garante que /api/:path* SEMPRE passe pelo proxy (sem bypass por extensões como .png/.svg)
   matcher: [
+    '/api/:path*',
     '/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
   ],
 };

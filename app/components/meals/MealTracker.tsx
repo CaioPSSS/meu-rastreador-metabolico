@@ -436,6 +436,7 @@ export default function MealTracker({
       {/* ── Modais Conectados ──────────────────────────────────────────────── */}
       {activeMealForAdd && (
         <FoodSearchModal
+          key={`${activeMealForAdd.id}:${preloadedFood?.id ?? 'search'}`}
           mealName={activeMealForAdd.name}
           mealId={activeMealForAdd.id}
           date={selectedDate}
@@ -445,14 +446,29 @@ export default function MealTracker({
             setActiveMealForAdd(null);
             setPreloadedFood(null);
           }}
+          onClearPreload={() => setPreloadedFood(null)}
           onSuccess={handleMealsChanged}
-          onOpenBarcode={() => setShowBarcodeScanner(true)}
-          onOpenOcr={() => setShowNutritionOcr(true)}
+          onOpenBarcode={() => {
+            // Mantém activeMealForAdd intacto para reabrir FoodSearchModal na etapa de porção!
+            setShowFoodSearch(false);
+            setShowBarcodeScanner(true);
+          }}
+          onOpenOcr={() => {
+            setShowFoodSearch(false);
+            setShowNutritionOcr(true);
+          }}
           onOpenVision={() => {
-            setActiveMealForVision(activeMealForAdd);
+            const targetMeal = activeMealForAdd;
+            setShowFoodSearch(false);
+            setActiveMealForAdd(null);
+            setPreloadedFood(null);
+            setActiveMealForVision(targetMeal);
             setShowMealVision(true);
           }}
-          onOpenCustomFood={() => setShowCustomFood(true)}
+          onOpenCustomFood={() => {
+            setShowFoodSearch(false);
+            setShowCustomFood(true);
+          }}
           selectedFoodPreload={preloadedFood}
         />
       )}
@@ -484,7 +500,10 @@ export default function MealTracker({
 
       <BarcodeScannerModal
         isOpen={showBarcodeScanner}
-        onClose={() => setShowBarcodeScanner(false)}
+        onClose={() => {
+          setShowBarcodeScanner(false);
+          setActiveMealForAdd(null);
+        }}
         onFoodFound={handleFoodFoundViaBarcode}
         onOpenOcr={() => {
           setShowBarcodeScanner(false);
@@ -494,13 +513,19 @@ export default function MealTracker({
 
       <NutritionOcrModal
         isOpen={showNutritionOcr}
-        onClose={() => setShowNutritionOcr(false)}
+        onClose={() => {
+          setShowNutritionOcr(false);
+          setActiveMealForAdd(null);
+        }}
         onFoodExtracted={handleFoodExtractedViaOcr}
       />
 
       <CustomFoodModal
         isOpen={showCustomFood}
-        onClose={() => setShowCustomFood(false)}
+        onClose={() => {
+          setShowCustomFood(false);
+          setActiveMealForAdd(null);
+        }}
         onSuccess={handleCustomFoodCreated}
       />
     </section>

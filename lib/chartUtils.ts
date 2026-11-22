@@ -1,4 +1,9 @@
-import { getLocalISODate, getYesterdayLocalISODate } from './dateUtils';
+import {
+  getLocalISODate,
+  getYesterdayLocalISODate,
+  isValidCalendarISODate,
+  shiftISODate,
+} from './dateUtils';
 
 // ---------------------------------------------------------------------------
 // Utilitários e constantes clínicas compartilhados pelos componentes de UI.
@@ -16,8 +21,8 @@ export const WATER_TARGET_ML = 3000;
 /** Ingestão mínima de proteína para preservar massa magra (g/kg) */
 export const PROTEIN_MIN_PER_KG = 1.6;
 
-/** kcal por kg de tecido misto (gordura + glicogênio + água) — mais realista que 7700 puro */
-export const ENERGY_PER_KG_MIXED = 6200;
+/** kcal por kg de tecido — unificado com o motor metabólico (7700 kcal/kg) */
+export const ENERGY_PER_KG_MIXED = 7700;
 
 /** Margem de compliance calórico (±kcal da meta = "no alvo") */
 export const CALORIE_COMPLIANCE_MARGIN = 150;
@@ -37,6 +42,7 @@ export function clamp(value: number, min: number, max: number): number {
 
 /** Normaliza um score para [0, 100]. */
 export function clampScore(value: number): number {
+  if (!Number.isFinite(value)) return 0;
   return clamp(Math.round(value), 0, 100);
 }
 
@@ -69,34 +75,36 @@ export function formatDateShort(iso: string): string {
 // ── Streak de Registro ───────────────────────────────────────────────────────
 
 /**
- * Calcula quantos dias consecutivos há logs registrados, contando para trás.
- * Aceita tanto hoje quanto ontem (no fuso local) como ponto de partida
- * (sem penalizar quem ainda não registrou o dia atual).
+ * Calcula quantos dias consecutivos há logs registrados até hoje/ontem (BRT),
+ * deduplicando datas e ignorando eventuais datas futuras.
  */
-export function calcStreak(logs: Array<{ date: string }>): number {
+export function calcStreak(logs: Array<{ date: string }>, now: Date = new Date()): number {
   if (logs.length === 0) return 0;
 
-  const sorted = [...logs].sort((a, b) => b.date.localeCompare(a.date));
+  const todayIso = getLocalISODate(now);
+  const yesterdayIso = getYesterdayLocalISODate(now);
 
-  const todayIso = getLocalISODate();
-  const yesterdayIso = getYesterdayLocalISODate();
+  // Deduplica e ignora datas futuras ou inválidas
+  const dateSet = new Set<string>();
+  for (const log of logs) {
+    if (typeof log.date === 'string' && isValidCalendarISODate(log.date) && log.date <= todayIso) {
+      dateSet.add(log.date);
+    }
+  }
 
-  // Ponto de partida: mais recente entre hoje e ontem
-  const mostRecent = sorted[0].date;
-  if (mostRecent !== todayIso && mostRecent !== yesterdayIso) return 0;
+  let cursor: string;
+  if (dateSet.has(todayIso)) {
+    cursor = todayIso;
+  } else if (dateSet.has(yesterdayIso)) {
+    cursor = yesterdayIso;
+  } else {
+    return 0;
+  }
 
   let streak = 0;
-  let expected = mostRecent;
-
-  for (const log of sorted) {
-    if (log.date === expected) {
-      streak++;
-      const d = new Date(`${expected}T00:00:00Z`);
-      d.setUTCDate(d.getUTCDate() - 1);
-      expected = d.toISOString().slice(0, 10);
-    } else {
-      break;
-    }
+  while (dateSet.has(cursor)) {
+    streak++;
+    cursor = shiftISODate(cursor, -1);
   }
 
   return streak;
@@ -105,19 +113,20 @@ export function calcStreak(logs: Array<{ date: string }>): number {
 // ── EWMA para gráficos (independente do motor) ───────────────────────────────
 
 /**
- * Calcula a série EWMA para um array de valores nulos ou numéricos.
+ * Calcula a série EMA para um array de valores nulos ou numéricos.
  * Mantém o valor anterior quando encontra null (forward-fill).
  */
 export function calculateEMAForChart(
   values: Array<number | null>,
   period = 7,
 ): Array<number | null> {
-  const alpha = 2 / (period + 1);
+  const safePeriod = Number.isFinite(period) && period >= 1 ? period : 7;
+  const alpha = 2 / (safePeriod + 1);
   const ema: Array<number | null> = [];
   let prev: number | null = null;
 
   for (const v of values) {
-    if (v === null) {
+    if (v === null || !Number.isFinite(v)) {
       ema.push(prev);
       continue;
     }
@@ -129,50 +138,64 @@ export function calculateEMAForChart(
 }
 
 /**
- * Calcula a inclinação EWMA (kg/dia) para uso na projeção dos gráficos.
- * Consistente com a metodologia do motor metabólico, dividindo pelo delta real de dias.
+ * Calcula a inclinação EWMA temporal (kg/dia) para uso na projeção dos gráficos.
+ * Consistente com o motor metabólico (decaimento contínuo α(Δt), τ = 4.48d).
  */
 export function calcEWMASlopeForChart(
   weightPoints: Array<{ date: string; value: number }>,
-  alpha = 0.2,
+  tauDays = 4.48,
 ): number {
-  if (weightPoints.length < 2) return 0;
+  const safeTau = Number.isFinite(tauDays) && tauDays > 0 ? tauDays : 4.48;
 
-  const sorted = [...weightPoints].sort((a, b) => a.date.localeCompare(b.date));
-  const ewmaSeries: Array<{ date: string; ewma: number }> = [];
-
-  let ewma = sorted[0].value;
-  ewmaSeries.push({ date: sorted[0].date, ewma });
-
-  for (let i = 1; i < sorted.length; i++) {
-    ewma = alpha * sorted[i].value + (1 - alpha) * ewma;
-    ewmaSeries.push({ date: sorted[i].date, ewma });
-  }
-
-  const latestPoint = ewmaSeries[ewmaSeries.length - 1];
-  const latestEwma = latestPoint.ewma;
-  const latestDate = new Date(`${latestPoint.date}T00:00:00Z`);
-  const targetRefDate = new Date(latestDate.getTime() - 7 * 86_400_000);
-
-  let refEwma = ewmaSeries[0].ewma;
-  let refDateActual = new Date(`${ewmaSeries[0].date}T00:00:00Z`);
-  let minDiff = Infinity;
-
-  for (let i = 0; i < ewmaSeries.length - 1; i++) {
-    const pt = ewmaSeries[i];
-    const ptDate = new Date(`${pt.date}T00:00:00Z`);
-    const diff = Math.abs(ptDate.getTime() - targetRefDate.getTime());
-    if (diff < minDiff) {
-      minDiff = diff;
-      refEwma = pt.ewma;
-      refDateActual = ptDate;
+  // Deduplica por data válida e ordena cronologicamente
+  const byDate = new Map<string, number>();
+  for (const pt of weightPoints) {
+    if (
+      typeof pt.date === 'string' &&
+      isValidCalendarISODate(pt.date) &&
+      typeof pt.value === 'number' &&
+      Number.isFinite(pt.value) &&
+      pt.value > 0
+    ) {
+      byDate.set(pt.date, pt.value);
     }
   }
 
-  const actualDays = Math.max(
-    1,
-    Math.round(Math.abs(latestDate.getTime() - refDateActual.getTime()) / 86_400_000)
-  );
+  const sorted = Array.from(byDate.entries())
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([date, value]) => ({ date, ms: Date.parse(`${date}T00:00:00Z`), value }));
 
-  return (latestEwma - refEwma) / actualDays;
+  if (sorted.length < 2) return 0;
+
+  const ewmaSeries: Array<{ date: string; ms: number; ewma: number }> = [];
+  let ewma = sorted[0].value;
+  ewmaSeries.push({ date: sorted[0].date, ms: sorted[0].ms, ewma });
+
+  for (let i = 1; i < sorted.length; i++) {
+    const dt = Math.max(1, Math.round((sorted[i].ms - sorted[i - 1].ms) / 86_400_000));
+    const alpha = 1 - Math.exp(-dt / safeTau);
+    ewma = alpha * sorted[i].value + (1 - alpha) * ewma;
+    ewmaSeries.push({ date: sorted[i].date, ms: sorted[i].ms, ewma });
+  }
+
+  const latestPoint = ewmaSeries[ewmaSeries.length - 1];
+  const targetRefMs = latestPoint.ms - 7 * 86_400_000;
+
+  let refPoint = ewmaSeries[0];
+  let minDiff = Math.abs(refPoint.ms - targetRefMs);
+
+  for (let i = 0; i < ewmaSeries.length - 1; i++) {
+    const pt = ewmaSeries[i];
+    const diff = Math.abs(pt.ms - targetRefMs);
+    if (diff <= minDiff) {
+      minDiff = diff;
+      refPoint = pt;
+    }
+  }
+
+  const actualDays = Math.round((latestPoint.ms - refPoint.ms) / 86_400_000);
+  if (actualDays <= 0) return 0;
+
+  const slope = (latestPoint.ewma - refPoint.ewma) / actualDays;
+  return Number.isFinite(slope) ? slope : 0;
 }

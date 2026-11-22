@@ -1,17 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { fetchOpenFoodFactsByBarcode } from '@/lib/foodCatalog/openFoodFacts';
+import { requireApiAuth } from '@/lib/auth';
 
 export async function GET(
   request: NextRequest,
-  { params }: { params: Promise<{ barcode: string }> }
+  { params }: { params: Promise<{ barcode: string }> },
 ) {
-  const { barcode } = await params;
-  const cleanBarcode = barcode.trim().replace(/\D/g, '');
+  // Defesa em profundidade (fecha bypass AUD-P0-07 mesmo em chamadas diretas)
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
 
-  if (!cleanBarcode) {
+  const { barcode } = await params;
+  // Rejeita sufixos não numéricos (ex.: ".png") em vez de sanitizar silenciosamente
+  const trimmed = barcode.trim();
+  if (!/^\d{6,20}$/.test(trimmed)) {
     return NextResponse.json({ error: 'Código de barras inválido.' }, { status: 400 });
   }
+
+  const cleanBarcode = trimmed;
 
   try {
     // 1. Verificar se já existe no banco local
@@ -27,7 +34,6 @@ export async function GET(
     const offFood = await fetchOpenFoodFactsByBarcode(cleanBarcode);
 
     if (offFood) {
-      // Salvar no banco local para cache persistente
       try {
         const savedFood = await prisma.foodItem.create({
           data: {
@@ -46,21 +52,21 @@ export async function GET(
           },
         });
         return NextResponse.json({ food: savedFood, source: 'openfoodfacts' });
-      } catch {
-        // Se falhar o insert por race condition, retorna o objeto OFF
+      } catch (insertErr) {
+        console.warn('[api/foods/barcode] Falha ao cachear produto OFF no DB:', insertErr);
         return NextResponse.json({ food: offFood, source: 'openfoodfacts' });
       }
     }
 
     return NextResponse.json(
       { error: 'Produto não encontrado na base de dados.', barcode: cleanBarcode },
-      { status: 404 }
+      { status: 404 },
     );
   } catch (err) {
     console.error('[api/foods/barcode] Erro:', err);
     return NextResponse.json(
       { error: 'Erro ao consultar código de barras.' },
-      { status: 500 }
+      { status: 500 },
     );
   }
 }

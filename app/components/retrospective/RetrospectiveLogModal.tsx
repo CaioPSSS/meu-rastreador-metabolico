@@ -277,9 +277,16 @@ export default function RetrospectiveLogModal({
       const isPartial = isPartialMode && hasTrackedItems;
       const mode: 'partial' | 'recall' | 'scale' = isPartial
         ? 'partial'
-        : usingAiReview || recallText.trim().length > 0
+        : usingAiReview
           ? 'recall'
           : 'scale';
+
+      const clampedMin = aiResult
+        ? Math.min(effectiveRetroCalories, Math.max(0, aiResult.totals.minCalories))
+        : undefined;
+      const clampedMax = aiResult
+        ? Math.max(effectiveRetroCalories, aiResult.totals.maxCalories)
+        : undefined;
 
       const payload = {
         date,
@@ -288,8 +295,8 @@ export default function RetrospectiveLogModal({
         mode,
         estimatedCalories: effectiveRetroCalories,
         estimatedProtein: effectiveRetroProtein,
-        minCalories: aiResult ? aiResult.totals.minCalories : undefined,
-        maxCalories: aiResult ? aiResult.totals.maxCalories : undefined,
+        minCalories: clampedMin,
+        maxCalories: clampedMax,
         recallText: recallText.trim() || null,
         recallBreakdown: editedItems.length > 0 ? editedItems : null,
       };

@@ -1,34 +1,37 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { extractNutritionFromImage } from '@/lib/ai/nutritionOcr';
+import { requireApiAuth } from '@/lib/auth';
+import { imageAiPostSchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
 
 export const maxDuration = 60;
 
 export async function POST(request: NextRequest) {
-  try {
-    const body = await request.json();
-    const { image } = body;
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
 
-    if (!image || typeof image !== 'string') {
-      return NextResponse.json(
-        { error: 'Imagem em base64 não fornecida.' },
-        { status: 400 }
-      );
-    }
+  const json = await parseJsonBody(request);
+  if (!json.ok) return json.response;
 
-    if (image.length > 4_500_000) {
+  const parsed = imageAiPostSchema.safeParse(json.data);
+  if (!parsed.success) {
+    const isTooBig = parsed.error.issues.some((i) => i.code === 'too_big' && i.path[0] === 'image');
+    if (isTooBig) {
       return NextResponse.json(
         { error: 'Imagem muito grande. Reduza a resolução ou envie uma foto menor.' },
-        { status: 413 }
+        { status: 413 },
       );
     }
+    return zodErrorResponse(parsed.error);
+  }
 
-    const extracted = await extractNutritionFromImage(image);
+  try {
+    const extracted = await extractNutritionFromImage(parsed.data.image);
     return NextResponse.json({ success: true, data: extracted });
   } catch (err: unknown) {
     console.error('[api/ai/nutrition-ocr] Erro:', err);
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Falha ao processar tabela nutricional.' },
-      { status: 500 }
+      { error: 'Não foi possível extrair a tabela nutricional da imagem. Verifique a iluminação e enquadramento.' },
+      { status: 500 },
     );
   }
 }

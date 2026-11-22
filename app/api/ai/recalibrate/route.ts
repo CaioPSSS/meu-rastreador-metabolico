@@ -1,27 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { runRecalibration } from '@/lib/recalibrationService';
-import { isRequestAuthenticated } from '@/lib/auth';
+import { requireApiAuth } from '@/lib/auth';
 
 export const maxDuration = 60;
 
 /**
  * POST /api/ai/recalibrate
  *
- * Gatilho manual para a recalibração da IA árbitro.
- * Executa os Steps 1+2 do pipeline (sinais do motor + decisão da IA)
- * sem gerar o relatório narrativo completo.
- *
- * Autenticado via sessão do usuário (cookie mt_session) ou Bearer token (CRON_SECRET).
+ * Gatilho manual para a recalibração da IA árbitro (Portão Semanal Único).
+ * Autenticado estritamente via sessão web (mt_session) ou Bearer APP_PASSWORD.
  */
 export async function POST(request: NextRequest) {
-  try {
-    if (!isRequestAuthenticated(request)) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
 
+  try {
     const apiKey = process.env.OPENROUTER_API_KEY;
     if (!apiKey) {
-      return NextResponse.json({ error: 'Missing OPENROUTER_API_KEY' }, { status: 500 });
+      return NextResponse.json({ error: 'Serviço de IA não configurado no servidor.' }, { status: 500 });
     }
 
     const { result, signals } = await runRecalibration(apiKey);
@@ -31,6 +27,8 @@ export async function POST(request: NextRequest) {
       confidence: result.confidence,
       dataQuality: {
         calorieEntries: signals.calorieEntriesCount,
+        effectiveCalorieDays: signals.effectiveCalorieDays,
+        exactDaysCount: signals.exactDaysCount,
         weightEntries: signals.weightEntriesCount,
       },
       recalibration: result,

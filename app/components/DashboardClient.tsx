@@ -13,7 +13,7 @@ import CatchUpBanner from './retrospective/CatchUpBanner';
 import RetrospectiveLogModal from './retrospective/RetrospectiveLogModal';
 import BatchRetrospectiveModal from './retrospective/BatchRetrospectiveModal';
 import { useMetabolicData, Log, Settings, LogFormState, SetupFormState } from '@/app/hooks/useMetabolicData';
-import { getDaysAgoLocalISODate, getLocalISODate } from '@/lib/dateUtils';
+import { getDaysAgoLocalISODate, getLocalISODate, getYesterdayLocalISODate } from '@/lib/dateUtils';
 import { average, calcStreak, clamp, CALORIE_COMPLIANCE_MARGIN } from '@/lib/chartUtils';
 import { EXERCISE_EATBACK_FACTOR } from '@/lib/metabolicAlgo';
 import {
@@ -39,8 +39,7 @@ const initialSetupForm: SetupFormState = {
   weeklyRate: '-0.5',
 };
 
-const initialLogForm: LogFormState = {
-  date: getLocalISODate(),
+const EMPTY_LOG_FORM_BASE: Omit<LogFormState, 'date'> = {
   weight: '',
   caloriesBurned: '',
   trainingType: 'Descanso',
@@ -54,7 +53,7 @@ const initialLogForm: LogFormState = {
 function buildLogFormForDate(targetDate: string, logsList: Log[]): LogFormState {
   const dayLog = logsList.find((l) => l.date === targetDate);
   if (!dayLog) {
-    return { ...initialLogForm, date: targetDate };
+    return { ...EMPTY_LOG_FORM_BASE, date: targetDate };
   }
   return {
     date: dayLog.date,
@@ -138,9 +137,7 @@ function CalorieProgressBar({
   const textColor = isOver ? 'text-rose-400' : isNear ? 'text-amber-300' : 'text-emerald-300';
 
   const todayStr = getLocalISODate();
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  const yesterdayStr = getLocalISODate(yesterday);
+  const yesterdayStr = getYesterdayLocalISODate();
 
   let dayLabel = `(${date})`;
   if (date === todayStr) {
@@ -227,9 +224,7 @@ function TodayMacroBar({ log }: { log: Log }) {
   if (items.length === 0) return null;
 
   const todayStr = getLocalISODate();
-  const yesterday = new Date();
-  yesterday.setDate(yesterday.getDate() - 1);
-  const yesterdayStr = getLocalISODate(yesterday);
+  const yesterdayStr = getYesterdayLocalISODate();
 
   let dayLabel = log.date;
   if (log.date === todayStr) {
@@ -347,9 +342,11 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
     return missing;
   }, [logs]);
 
-  // Procura o log mais recente que tenha calorias registradas.
-  const latestLogWithNutrition = logs.find((l) => l.caloriesConsumed !== null && l.caloriesConsumed > 0) ?? logs[0] ?? null;
+  // Procura o log mais recente que tenha calorias registradas (inclusive jejum 0 kcal).
+  const latestLogWithNutrition = logs.find((l) => l.caloriesConsumed !== null) ?? logs[0] ?? null;
   const latestLog = logs[0] ?? null;
+  const latestKnownWeight =
+    logs.find((l) => typeof l.weight === 'number' && Number.isFinite(l.weight) && l.weight > 0)?.weight ?? null;
   const activeCalories = latestLogWithNutrition?.caloriesConsumed ?? null;
   const activeCaloriesDate = latestLogWithNutrition?.date ?? (latestLog?.date || getLocalISODate());
 
@@ -482,10 +479,8 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
   const retrospectiveDayLog = retrospectiveDate
     ? logs.find((l) => l.date === retrospectiveDate) ?? null
     : null;
-  const retrospectiveTrackedTotals =
-    retrospectiveDate === selectedMealDate && mealTotals && mealTotals.calories > 0
-      ? { calories: mealTotals.calories, protein: mealTotals.protein }
-      : null;
+  // Passa null para o modal buscar via GET /api/meals (read-only) de forma autoritativa sem race condition de troca de data
+  const retrospectiveTrackedTotals = null;
 
   // ── Render ────────────────────────────────────────────────────────────────
   return (
@@ -607,7 +602,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
           trackedTotals={retrospectiveTrackedTotals}
           calorieTarget={settings.currentCalorieTarget}
           baselineProteinG={baselineProteinG}
-          userWeightKg={latestLog?.weight ?? null}
+          userWeightKg={latestKnownWeight}
           scaleConfig={normalizedScaleConfig}
           onSaved={refresh}
         />
@@ -621,7 +616,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
           logs={logs}
           calorieTarget={settings.currentCalorieTarget}
           baselineProteinG={baselineProteinG}
-          userWeightKg={latestLog?.weight ?? null}
+          userWeightKg={latestKnownWeight}
           scaleConfig={normalizedScaleConfig}
           onSaved={refresh}
           onOpenDetailedForDate={(date) => {
@@ -657,7 +652,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
         selectedDate={selectedMealDate}
         onDateChange={handleDateChange}
         calorieTarget={settings.currentCalorieTarget}
-        userWeight={latestLog?.weight ?? null}
+        userWeight={latestKnownWeight}
         caloriesBurned={selectedDayCaloriesBurned}
         dayLog={selectedDayLog}
         onOpenRetrospective={() => setRetrospectiveDate(selectedMealDate)}

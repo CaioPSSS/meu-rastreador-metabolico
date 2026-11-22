@@ -1,5 +1,16 @@
 import { prisma } from './prisma';
 import { computeMotorSignals, buildWeekSummary, MotorSignals, WeekSummary } from './motorSignals';
+import {
+  MAX_CYCLE_SHIFT_KCAL,
+  deduplicateAndSortLogs,
+  getPrescribedTargetBounds,
+  normalizeWeeklyRateForGoal,
+} from './metabolicAlgo';
+import {
+  DEFAULT_TEXT_MODELS,
+  callOpenRouterWithFallback,
+  extractJsonObject,
+} from './ai/openRouterClient';
 
 // ---------------------------------------------------------------------------
 // Tipos
@@ -24,22 +35,22 @@ interface AiArbitrationResponse {
 }
 
 // ---------------------------------------------------------------------------
-// Prompt do sistema — IA Árbitro de Meta
+// Prompt do sistema — IA Árbitro de Meta (Supervisora do Núcleo Unificado)
 // ---------------------------------------------------------------------------
 
-const ARBITER_SYSTEM_PROMPT = `Você é um sistema de controle metabólico de precisão.
-Sua ÚNICA tarefa é decidir se a meta calórica do usuário deve ser ajustada neste ciclo semanal.
-Os sinais que você receberá foram calculados deterministicamente por um motor matemático — não questione os números.
+const ARBITER_SYSTEM_PROMPT = `Você é um sistema de controle metabólico de precisão atuando como supervisor clínico de um motor matemático determinístico.
+Sua ÚNICA tarefa é decidir se a meta calórica BASE do usuário deve ser ajustada neste ciclo semanal, podendo confirmar, moderar ou vetar a proposta determinística do motor.
+Os sinais que você receberá foram calculados deterministicamente — não invente nem recalcule números fora deles.
 
 REGRAS OBRIGATÓRIAS:
-1. Só ajuste a meta se a tendência de peso for significativamente diferente do objetivo declarado.
-2. O ajuste máximo permitido é ±200 kcal por ciclo. Não proponha delta fora desse intervalo.
+1. Só ajuste a meta se a tendência de peso divergir significativamente do objetivo declarado (ou se a meta atual estiver fora do corredor seguro de BMR).
+2. O ajuste máximo permitido é ±200 kcal por ciclo. Não proponha delta fora desse intervalo. Se shouldAdjust for false, retorne newTarget igual à meta atual e delta igual a 0.
 3. Se o compliance calórico for < 70%, a causa provável é aderência comportamental, não meta errada. Nesse caso, NÃO ajuste — informe o diagnóstico.
-4. Se a tendência de peso já estiver dentro de 50% da taxa desejada, mantenha a meta.
+4. Estabilidade: em "maintenance", se |tendência semanal| <= 0.10 kg/semana, mantenha a meta. Em "loss" ou "gain", se a tendência já estiver dentro de ±0.10 kg/semana ou 50% da taxa desejada (no sinal correto), mantenha a meta.
 5. Justifique em exatamente 2 frases, citando os números específicos que motivaram a decisão.
 6. Retorne APENAS JSON válido, sem markdown, sem texto adicional fora do JSON.
-7. O usuário recebe um bônus diário de 65% das calorias queimadas em exercício (eat-back equilibrado, dados do Strava e cálculos baseados em séries/RPE/peso). Considere isso ao avaliar se a meta calórica BASE precisa de ajuste — a meta base é o alvo SEM exercício.
-8. Considere a proporção de dias exatos (pesados) vs. estimados/retrospectivos (recordatório IA, parcial completado ou escala rápida). Quando a estagnação ou ganho de peso coincidir com dias marcados como fuga alimentar (minor_deviation, off_diet ou binge), trate como desvio comportamental e NÃO reduza a meta base por falsa queda metabólica.`;
+7. O usuário recebe bônus diário de 65% das calorias de exercício (eat-back). O TDEE BASE empírico já desconta esse eat-back médio — avalie sempre ajustes sobre a meta BASE (sem exercício).
+8. Considere a proporção de dias exatos (pesados) vs. estimados/retrospectivos e a incerteza propagada σ_I. Quando estagnação ou ganho coincidir com fugas alimentares (minor_deviation, off_diet ou binge), trate como desvio comportamental e NÃO reduza a meta base por falsa queda metabólica.`;
 
 // ---------------------------------------------------------------------------
 // Construção do prompt de arbitragem
@@ -48,11 +59,23 @@ REGRAS OBRIGATÓRIAS:
 function buildArbiterPrompt(
   signals: MotorSignals,
   settings: { currentCalorieTarget: number; goal: string; weeklyRate: number },
+  bounds: { floor: number; ceiling: number; bmr: number | null },
   recentSummaries: WeekSummary[],
 ): string {
-  const summaryContext = recentSummaries.length > 0
-    ? JSON.stringify(recentSummaries, null, 2)
-    : 'Sem histórico anterior disponível.';
+  const safeSummaries = recentSummaries.slice(0, 3).map((s) => ({
+    weekOf: s.weekOf,
+    avgCalories: s.avgCalories,
+    avgProteinPerKg: s.avgProteinPerKg,
+    weightTrendKgPerWeek: s.weightTrendKgPerWeek,
+    calorieCompliance: s.calorieCompliance,
+    exactDaysCount: s.exactDaysCount,
+    estimatedDaysCount: s.estimatedDaysCount,
+  }));
+
+  const summaryContext =
+    safeSummaries.length > 0
+      ? JSON.stringify(safeSummaries, null, 2)
+      : 'Sem histórico anterior disponível.';
 
   const modeSummary =
     `${signals.exactDaysCount} exatos, ${signals.loggingModeCounts.partial_completed} parciais completados, ` +
@@ -64,112 +87,62 @@ function buildArbiterPrompt(
     .map(([tier, count]) => `${tier}: ${count}`)
     .join(', ');
 
+  const effectiveWeeklyRate = normalizeWeeklyRateForGoal(settings.goal, settings.weeklyRate);
+
   return `SINAIS DO MOTOR (calculados deterministicamente — não questione os valores):
-- TDEE empírico (EWMA, ponderado por confiabilidade): ${signals.tdeeEmpirical ?? 'insuficiente'} kcal
-- Tendência de peso (últimos 7d): ${signals.weightTrendKgPerWeek ?? 'insuficiente'} kg/semana (positivo = ganho, negativo = perda)
-- Calorias médias consumidas (ponderadas): ${signals.avgCaloriesIn ?? 'insuficiente'} kcal/dia
-- Compliance calórico: ${signals.calorieCompliance}% (dias com consumo dentro de ±150 kcal da meta e sem fuga alimentar)
+- TDEE BASE empírico (EWMA temporal, já descontado eat-back de 65%): ${signals.tdeeEmpirical ?? 'insuficiente'} kcal/dia
+- TDEE TOTAL empírico (com exercício): ${signals.tdeeTotalEmpirical ?? 'insuficiente'} kcal/dia
+- Proposta determinística do núcleo metabólico: ${signals.recommendedBaseTarget ?? settings.currentCalorieTarget} kcal/dia
+- Corredor seguro de caloria prescrita (BMR ${bounds.bmr ?? 'N/D'}): [${bounds.floor}, ${bounds.ceiling}] kcal/dia
+- Tendência de peso (EWMA temporal, últimos 7d): ${signals.weightTrendKgPerWeek ?? 'insuficiente'} kg/semana (positivo = ganho, negativo = perda)
+- Calorias médias consumidas (média 1/N sem viés MNAR): ${signals.avgCaloriesIn ?? 'insuficiente'} ± ${signals.intakeUncertaintyKcal ?? 0} kcal/dia (σ_I)
+- Compliance calórico: ${signals.calorieCompliance}% (dias dentro de ±150 kcal da meta efetiva e sem fuga alimentar)
 - Compliance proteico: ${signals.avgProteinPerKg ?? 'insuficiente'} g/kg (referência: ≥1.6 g/kg)
 - Qualidade dos dados: ${signals.confidence.toUpperCase()} — ${modeSummary} | ${signals.weightEntriesCount} pesagens nos últimos 14 dias
 - Fugas/Escala retrospectiva na janela: ${adherenceEntries || 'nenhum dia retrospectivo'}
-- Gasto médio de exercício (dias de treino): ${signals.avgExerciseBurn ?? 'sem dados'} kcal/dia (${signals.trainingDaysCount ?? 0} dias de treino nos últimos 14 dias). Fator eat-back de 65% é aplicado ao orçamento diário visível do usuário.
-- Meta calórica atual: ${settings.currentCalorieTarget} kcal/dia
-- Objetivo: ${settings.goal} | Taxa semanal desejada: ${settings.weeklyRate} kg/semana
+- Gasto médio de exercício (dias de treino): ${signals.avgExerciseBurn ?? 'sem dados'} kcal/dia (${signals.trainingDaysCount} dias de treino; eat-back médio: +${signals.avgExerciseEatback ?? 0} kcal/dia)
+- Meta calórica BASE atual: ${settings.currentCalorieTarget} kcal/dia
+- Objetivo: ${settings.goal} | Taxa semanal efetiva desejada: ${effectiveWeeklyRate} kg/semana
 
 CONTEXTO HISTÓRICO (semanas anteriores):
 ${summaryContext}
 
 INSTRUÇÃO:
-Decida se a meta deve mudar esta semana. Justifique em exatamente 2 frases citando os números.
+Decida se a meta BASE deve mudar esta semana. Justifique em exatamente 2 frases citando os números.
 Retorne APENAS este JSON válido:
 {"shouldAdjust": boolean, "newTarget": number, "delta": number, "reasoning": "string"}`;
 }
 
 // ---------------------------------------------------------------------------
-// callOpenRouter — chamada à API com fallback
+// parseArbiterResponse — extrai e valida o JSON da resposta da IA (dentro do loop!)
 // ---------------------------------------------------------------------------
 
-async function callOpenRouter(
-  apiKey: string,
-  userPrompt: string,
-): Promise<string> {
-  const models = [
-    process.env.OPENROUTER_MODEL,
-    'deepseek/deepseek-chat-v3-0324',
-    'google/gemini-2.5-flash',
-    'openai/gpt-4o-mini',
-  ].filter((m): m is string => Boolean(m));
+export function parseArbiterResponse(rawContent: string): AiArbitrationResponse | null {
+  const parsed = extractJsonObject(rawContent);
+  if (!parsed) return null;
 
-  for (const model of models) {
-    try {
-      const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': 'https://meu-rastreador-metabolico.vercel.app',
-          'X-Title': 'Metabolic Tracker Recalibration',
-        },
-        body: JSON.stringify({
-          model,
-          messages: [
-            { role: 'system', content: ARBITER_SYSTEM_PROMPT },
-            { role: 'user', content: userPrompt },
-          ],
-        }),
-      });
-
-      if (response.ok) {
-        const result = await response.json();
-        const content: string | undefined = result.choices?.[0]?.message?.content;
-        if (content && !result.error) return content;
-      } else {
-        console.warn(`[recalibrationService] Modelo ${model} retornou status ${response.status}. Tentando próximo...`);
-      }
-    } catch (err) {
-      console.warn(`[recalibrationService] Erro de rede no modelo ${model}:`, err);
-    }
-  }
-
-  throw new Error('[recalibrationService] Todos os modelos do OpenRouter falharam.');
-}
-
-// ---------------------------------------------------------------------------
-// parseArbiterResponse — extrai e valida o JSON da resposta da IA
-// ---------------------------------------------------------------------------
-
-function parseArbiterResponse(rawContent: string): AiArbitrationResponse | null {
-  try {
-    // Extrai o bloco JSON mesmo se a IA envolver em markdown ou texto extra
-    const jsonMatch = rawContent.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return null;
-    const parsed = JSON.parse(jsonMatch[0]);
-    if (
-      typeof parsed.shouldAdjust !== 'boolean' ||
-      typeof parsed.newTarget !== 'number' ||
-      typeof parsed.delta !== 'number' ||
-      typeof parsed.reasoning !== 'string'
-    ) {
-      return null;
-    }
-    return parsed as AiArbitrationResponse;
-  } catch {
+  if (
+    typeof parsed.shouldAdjust !== 'boolean' ||
+    typeof parsed.newTarget !== 'number' ||
+    !Number.isFinite(parsed.newTarget) ||
+    typeof parsed.delta !== 'number' ||
+    !Number.isFinite(parsed.delta) ||
+    typeof parsed.reasoning !== 'string' ||
+    parsed.reasoning.trim().length < 10
+  ) {
     return null;
   }
+
+  return {
+    shouldAdjust: parsed.shouldAdjust,
+    newTarget: Math.round(parsed.newTarget),
+    delta: Math.round(parsed.delta),
+    reasoning: parsed.reasoning.trim(),
+  };
 }
 
 // ---------------------------------------------------------------------------
-// runRecalibration — função principal exportada
-//
-// Fluxo:
-//   1. Busca logs e settings
-//   2. Calcula sinais do motor (confidence determinística)
-//   3. Se confidence === 'low', retorna sem chamar a IA (economiza API)
-//   4. Busca últimas 3 weekSummary do histórico
-//   5. Chama a IA árbitro
-//   6. Valida resposta aritmeticamente (server-side)
-//   7. Se válido e shouldAdjust: atualiza UserSettings (coordena com o gate semanal)
-//   8. Retorna RecalibrationResult completo
+// runRecalibration — Portão Semanal Único de Recalibração
 // ---------------------------------------------------------------------------
 
 export async function runRecalibration(apiKey: string): Promise<{
@@ -179,7 +152,7 @@ export async function runRecalibration(apiKey: string): Promise<{
 }> {
   // 1. Buscar dados
   const [logs, settings, recentReports] = await Promise.all([
-    prisma.dailyLog.findMany({ orderBy: { date: 'desc' }, take: 21 }),
+    prisma.dailyLog.findMany({ orderBy: { date: 'desc' }, take: 28 }),
     prisma.userSettings.findUnique({ where: { id: 'singleton' } }),
     prisma.aiReport.findMany({
       orderBy: { createdAt: 'desc' },
@@ -190,34 +163,7 @@ export async function runRecalibration(apiKey: string): Promise<{
 
   if (!settings) throw new Error('[recalibrationService] UserSettings não encontrado.');
 
-  // Gate temporal: evitar duplo-recálculo (motor determinístico + IA árbitro)
-  // Se a meta já foi ajustada nos últimos 3 dias, pular recalibração.
-  if (settings.lastRecalcAt) {
-    const daysSinceLastRecalc = Math.floor(
-      (Date.now() - new Date(settings.lastRecalcAt).getTime()) / 86_400_000
-    );
-    if (daysSinceLastRecalc < 3) {
-      const baseResult: RecalibrationResult = {
-        confidence: 'low',
-        previousTarget: settings.currentCalorieTarget,
-        newTarget: settings.currentCalorieTarget,
-        delta: 0,
-        reasoning:
-          `Meta já foi recalculada há ${daysSinceLastRecalc} dia(s) ` +
-          `(motivo: '${settings.recalcReason ?? 'desconhecido'}'). ` +
-          `Aguardando mínimo de 3 dias entre ajustes para evitar oscilação.`,
-        shouldAdjust: false,
-        applied: false,
-        appliedAt: null,
-      };
-      // Still compute signals and summary for the report even if not recalibrating
-      const signals = computeMotorSignals(logs, settings);
-      const weekSummary = buildWeekSummary(logs, signals);
-      return { result: baseResult, signals, weekSummary };
-    }
-  }
-
-  // 2. Calcular sinais determinísticos
+  // 2. Calcular sinais determinísticos SEMPRE antes de qualquer gate (nunca falsificar confidence)
   const signals = computeMotorSignals(logs, settings);
   const weekSummary = buildWeekSummary(logs, signals);
 
@@ -232,6 +178,20 @@ export async function runRecalibration(apiKey: string): Promise<{
     appliedAt: null,
   };
 
+  // Gate temporal mínimo de 3 dias (protege contra duplo acionamento cron + manual)
+  if (settings.lastRecalcAt) {
+    const daysSinceLastRecalc = Math.floor(
+      (Date.now() - new Date(settings.lastRecalcAt).getTime()) / 86_400_000,
+    );
+    if (daysSinceLastRecalc < 3) {
+      baseResult.reasoning =
+        `Meta já foi ajustada há ${daysSinceLastRecalc} dia(s) ` +
+        `(motivo: '${settings.recalcReason ?? 'desconhecido'}'). ` +
+        `Aguardando mínimo de 3 dias entre ajustes para evitar oscilação.`;
+      return { result: baseResult, signals, weekSummary };
+    }
+  }
+
   // 3. Dados insuficientes → não chamar IA
   if (signals.confidence === 'low') {
     baseResult.reasoning =
@@ -241,78 +201,132 @@ export async function runRecalibration(apiKey: string): Promise<{
     return { result: baseResult, signals, weekSummary };
   }
 
+  // Corredor seguro baseado em BMR/sexo
+  const sortedLogs = deduplicateAndSortLogs(logs);
+  const latestWeight = [...sortedLogs]
+    .reverse()
+    .find((l) => typeof l.weight === 'number' && Number.isFinite(l.weight) && l.weight > 0)?.weight ?? null;
+
+  const bounds = getPrescribedTargetBounds({
+    age: settings.age,
+    height: settings.height,
+    gender: settings.gender,
+    weightKg: latestWeight,
+  });
+
   // 4. Contexto histórico (weekSummaries das últimas 3 semanas)
   const recentSummaries: WeekSummary[] = recentReports
-    .filter((r) => r.weekSummary !== null)
+    .filter((r) => r.weekSummary !== null && typeof r.weekSummary === 'object')
     .map((r) => r.weekSummary as unknown as WeekSummary);
 
-  // 5. Prompt e chamada à IA
-  const userPrompt = buildArbiterPrompt(signals, settings, recentSummaries);
-  let rawContent = '';
+  // 5. Prompt e chamada à IA com parse/validação DENTRO do loop de fallback
+  const userPrompt = buildArbiterPrompt(signals, settings, bounds, recentSummaries);
+  let parsed: AiArbitrationResponse;
   try {
-    rawContent = await callOpenRouter(apiKey, userPrompt);
+    const response = await callOpenRouterWithFallback({
+      apiKey,
+      models: [process.env.OPENROUTER_MODEL, ...DEFAULT_TEXT_MODELS],
+      messages: [
+        { role: 'system', content: ARBITER_SYSTEM_PROMPT },
+        { role: 'user', content: userPrompt },
+      ],
+      title: 'Metabolic Tracker Recalibration',
+      logTag: 'recalibrationService',
+      temperature: 0.1,
+      maxTokens: 400,
+      jsonMode: true,
+      timeoutMs: 20_000,
+      parse: parseArbiterResponse,
+    });
+    parsed = response.data;
   } catch (err) {
-    baseResult.reasoning = `Falha na chamada à IA árbitro: ${String(err).slice(0, 200)}. Meta mantida.`;
+    baseResult.reasoning = `Falha na chamada à IA árbitro: ${String(err).slice(0, 180)}. Meta mantida.`;
     return { result: baseResult, signals, weekSummary };
   }
 
-  // 6. Parsear e validar resposta
-  const parsed = parseArbiterResponse(rawContent);
+  const result: RecalibrationResult = {
+    ...baseResult,
+    shouldAdjust: parsed.shouldAdjust,
+    reasoning: parsed.reasoning,
+  };
 
-  if (!parsed) {
-    baseResult.reasoning = `IA não retornou JSON válido. Resposta bruta: ${rawContent.slice(0, 200)}. Meta mantida.`;
-    return { result: baseResult, signals, weekSummary };
+  // Se a IA decidiu NÃO ajustar, preserva o raciocínio clínico sem exigir validação de newTarget
+  if (!parsed.shouldAdjust) {
+    result.shouldAdjust = false;
+    result.newTarget = settings.currentCalorieTarget;
+    result.delta = 0;
+    return { result, signals, weekSummary };
   }
 
-  const result = { ...baseResult };
-  result.shouldAdjust = parsed.shouldAdjust;
-  result.reasoning = parsed.reasoning;
-
-  // Validação aritmética server-side
+  // 6. Validação aritmética server-side (com resolução de deadlock para alvos legados fora de bounds)
   const proposedTarget = Math.round(parsed.newTarget);
-  const isValidRange = proposedTarget >= 1200 && proposedTarget <= 5000;
   const actualDelta = proposedTarget - settings.currentCalorieTarget;
-  const isWithinMaxShift = Math.abs(actualDelta) <= 200;
-  // Tolerância de 50 kcal para arredondamentos da IA
-  const isDeltaConsistent = Math.abs(actualDelta - parsed.delta) <= 50;
+
+  // No-op com shouldAdjust: true e delta === 0 não grava no banco nem reporta applied: true
+  if (actualDelta === 0) {
+    result.shouldAdjust = false;
+    result.newTarget = settings.currentCalorieTarget;
+    result.delta = 0;
+    return { result, signals, weekSummary };
+  }
+
+  const isWithinMaxShift = Math.abs(actualDelta) <= MAX_CYCLE_SHIFT_KCAL;
+  const isDeltaConsistent =
+    Math.abs(actualDelta - parsed.delta) <= 10 &&
+    (parsed.delta === 0 || Math.sign(actualDelta) === Math.sign(parsed.delta));
+
+  // Permite convergir passo-a-passo na direção do corredor [floor, ceiling] se o valor atual estiver fora
+  const isInsideCorridor = proposedTarget >= bounds.floor && proposedTarget <= bounds.ceiling;
+  const isConvergingTowardCorridor =
+    (settings.currentCalorieTarget < bounds.floor &&
+      proposedTarget > settings.currentCalorieTarget &&
+      proposedTarget <= bounds.ceiling) ||
+    (settings.currentCalorieTarget > bounds.ceiling &&
+      proposedTarget < settings.currentCalorieTarget &&
+      proposedTarget >= bounds.floor);
+
+  const isValidRange = isInsideCorridor || isConvergingTowardCorridor;
 
   if (!isValidRange || !isWithinMaxShift || !isDeltaConsistent) {
     console.warn('[recalibrationService] Validação aritmética falhou:', {
       proposedTarget,
       proposedDelta: parsed.delta,
       actualDelta,
+      bounds,
       isValidRange,
       isWithinMaxShift,
       isDeltaConsistent,
     });
     result.shouldAdjust = false;
+    result.newTarget = settings.currentCalorieTarget;
+    result.delta = 0;
     result.reasoning =
       `Proposta da IA (${proposedTarget} kcal, delta ${parsed.delta}) não passou na validação` +
-      ` aritmética do servidor. Meta mantida em ${settings.currentCalorieTarget} kcal.`;
+      ` aritmética do servidor (corredor [${bounds.floor}, ${bounds.ceiling}], máx ±${MAX_CYCLE_SHIFT_KCAL}).` +
+      ` Meta mantida em ${settings.currentCalorieTarget} kcal.`;
     return { result, signals, weekSummary };
   }
 
   result.newTarget = proposedTarget;
   result.delta = actualDelta; // Delta autoritativo (calculado server-side)
 
-  // 7. Aplicar se shouldAdjust === true e passou na validação
-  if (result.shouldAdjust) {
-    await prisma.userSettings.update({
-      where: { id: 'singleton' },
-      data: {
-        currentCalorieTarget: result.newTarget,
-        previousCalorieTarget: settings.currentCalorieTarget,
-        lastRecalcAt: new Date(),
-        recalcReason: 'ai_decision',
-      },
-    });
-    result.applied = true;
-    result.appliedAt = new Date().toISOString();
-    console.log(
-      `[recalibrationService] Meta ajustada pela IA: ${settings.currentCalorieTarget} → ${result.newTarget} kcal` +
+  // 7. Aplicar ajuste real (apenas quando shouldAdjust === true && actualDelta !== 0)
+  await prisma.userSettings.update({
+    where: { id: 'singleton' },
+    data: {
+      currentCalorieTarget: result.newTarget,
+      previousCalorieTarget: settings.currentCalorieTarget,
+      lastRecalcAt: new Date(),
+      recalcReason: 'ai_decision',
+    },
+  });
+
+  result.applied = true;
+  result.appliedAt = new Date().toISOString();
+  console.log(
+    `[recalibrationService] Meta ajustada pela IA: ${settings.currentCalorieTarget} → ${result.newTarget} kcal` +
       ` (${result.delta > 0 ? '+' : ''}${result.delta} kcal)`,
-    );
-  }
+  );
 
   return { result, signals, weekSummary };
 }

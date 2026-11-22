@@ -1,9 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { verifyTrainerToken } from '@/lib/auth';
+import { isValidCalendarISODate } from '@/lib/dateUtils';
 import { isEstimatedLoggingMode, normalizeLoggingMode } from '@/lib/retrospectiveConfig';
 
 export const dynamic = 'force-dynamic';
+
+const MAX_RANGE_DAYS = 90;
 
 export async function GET(request: NextRequest) {
   try {
@@ -20,6 +23,9 @@ export async function GET(request: NextRequest) {
 
     // Consulta de uma data específica
     if (date) {
+      if (!isValidCalendarISODate(date)) {
+        return NextResponse.json({ error: 'Parâmetro date inválido (YYYY-MM-DD).' }, { status: 400 });
+      }
       const log = await prisma.dailyLog.findUnique({ where: { date } });
       const loggingMode = log ? normalizeLoggingMode(log.loggingMode) : 'untracked';
       return NextResponse.json({
@@ -43,13 +49,37 @@ export async function GET(request: NextRequest) {
       });
     }
 
-    // Consulta de um intervalo de datas
+    // Consulta de um intervalo de datas (validado e limitado a 90 dias)
     if (startDate && endDate) {
+      if (!isValidCalendarISODate(startDate) || !isValidCalendarISODate(endDate)) {
+        return NextResponse.json(
+          { error: 'Parâmetros startDate e endDate inválidos (YYYY-MM-DD).' },
+          { status: 400 },
+        );
+      }
+      if (startDate > endDate) {
+        return NextResponse.json(
+          { error: 'startDate deve ser menor ou igual a endDate.' },
+          { status: 400 },
+        );
+      }
+
+      const spanDays = Math.round(
+        (Date.parse(`${endDate}T00:00:00Z`) - Date.parse(`${startDate}T00:00:00Z`)) / 86_400_000,
+      );
+      if (spanDays > MAX_RANGE_DAYS) {
+        return NextResponse.json(
+          { error: `Intervalo máximo permitido é de ${MAX_RANGE_DAYS} dias.` },
+          { status: 400 },
+        );
+      }
+
       const logs = await prisma.dailyLog.findMany({
         where: {
           date: { gte: startDate, lte: endDate },
         },
         orderBy: { date: 'asc' },
+        take: MAX_RANGE_DAYS + 1,
       });
 
       return NextResponse.json({

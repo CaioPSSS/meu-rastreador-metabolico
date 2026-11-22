@@ -1,7 +1,8 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { EXERCISE_EATBACK_FACTOR } from '@/lib/metabolicAlgo';
-import { getDaysAgoLocalISODate } from '@/lib/dateUtils';
+import { getWindowStartISODate } from '@/lib/dateUtils';
+import { requireApiAuth } from '@/lib/auth';
 import {
   computeScaleEstimate,
   normalizeAdherenceScaleConfig,
@@ -13,35 +14,30 @@ import {
   TypicalMealProfileEntry,
   estimateDietaryRecall,
 } from '@/lib/ai/dietaryRecallEstimate';
+import { dietaryRecallPostSchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
 
 export const maxDuration = 60;
 
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
+
+  const json = await parseJsonBody(request);
+  if (!json.ok) return json.response;
+
+  const parsed = dietaryRecallPostSchema.safeParse(json.data);
+  if (!parsed.success) {
+    return zodErrorResponse(parsed.error);
+  }
+
+  const { date, recallText, adherenceTier, proteinTier, isPartial } = parsed.data;
+  const normalizedTier = normalizeAdherenceTier(adherenceTier)!;
+  const normalizedProtein = normalizeProteinTier(proteinTier);
+  const windowStart14 = getWindowStartISODate(14);
+
   try {
-    const body = await request.json();
-    const { date, recallText, adherenceTier, proteinTier, isPartial } = body;
-
-    if (!date || typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-      return NextResponse.json({ error: 'Data inválida (formato esperado: YYYY-MM-DD).' }, { status: 400 });
-    }
-
-    if (!recallText || typeof recallText !== 'string' || recallText.trim().length < 5) {
-      return NextResponse.json(
-        { error: 'Descreva brevemente o que você comeu para gerar a estimativa.' },
-        { status: 400 },
-      );
-    }
-
-    const normalizedTier = normalizeAdherenceTier(adherenceTier);
-    if (!normalizedTier) {
-      return NextResponse.json({ error: 'Nível da escala qualitativa inválido.' }, { status: 400 });
-    }
-
-    const normalizedProtein = normalizeProteinTier(proteinTier);
-    const fourteenDaysAgo = getDaysAgoLocalISODate(14);
-
     // Buscar contexto real do usuário em paralelo
-    const [settings, dayLog, dayMeals, recentTrackedLogs, recentMeals] = await Promise.all([
+    const [settings, dayLog, dayMeals, recentTrackedLogs, latestWeightLog, recentMeals] = await Promise.all([
       prisma.userSettings.findUnique({ where: { id: 'singleton' } }),
       prisma.dailyLog.findUnique({ where: { date } }),
       prisma.meal.findMany({
@@ -51,15 +47,20 @@ export async function POST(request: Request) {
       }),
       prisma.dailyLog.findMany({
         where: {
-          date: { gte: fourteenDaysAgo },
+          date: { gte: windowStart14 },
           loggingMode: 'tracked',
           caloriesConsumed: { not: null },
         },
         orderBy: { date: 'desc' },
       }),
+      prisma.dailyLog.findFirst({
+        where: { weight: { not: null } },
+        orderBy: { date: 'desc' },
+        select: { weight: true },
+      }),
       prisma.meal.findMany({
         where: {
-          date: { gte: fourteenDaysAgo, not: date },
+          date: { gte: windowStart14, not: date },
         },
         include: { items: true },
       }),
@@ -69,7 +70,6 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Configurações do usuário não encontradas.' }, { status: 400 });
     }
 
-    // Proteína e peso médios dos dias exatos recentes
     const trackedProteins = recentTrackedLogs
       .map((l) => l.proteinConsumed)
       .filter((p): p is number => p !== null && p > 0);
@@ -78,7 +78,6 @@ export async function POST(request: Request) {
         ? Math.round(trackedProteins.reduce((s, v) => s + v, 0) / trackedProteins.length)
         : null;
 
-    const latestWeightLog = recentTrackedLogs.find((l) => l.weight !== null);
     const scaleConfig = normalizeAdherenceScaleConfig(settings.adherenceScaleConfig);
 
     const scaleEstimate = computeScaleEstimate({
@@ -88,7 +87,7 @@ export async function POST(request: Request) {
       adherenceTier: normalizedTier,
       proteinTier: normalizedProtein,
       baselineProteinG,
-      userWeightKg: latestWeightLog?.weight ?? null,
+      userWeightKg: dayLog?.weight ?? latestWeightLog?.weight ?? null,
       scaleConfig,
     });
 
@@ -143,7 +142,7 @@ export async function POST(request: Request) {
         const mProt = Math.round(meal.items.reduce((s, i) => s + (i.protein || 0), 0));
         totalCal += mCal;
         totalProt += mProt;
-        const itemNames = meal.items.map((i) => i.name).slice(0, 4).join(', ');
+        const itemNames = meal.items.map((i) => i.name).slice(0, 12).join(', ');
         mealsSummary.push(`${meal.name}: ${mCal} kcal / ${mProt}g prot (${itemNames})`);
       }
 
@@ -158,7 +157,7 @@ export async function POST(request: Request) {
 
     const estimate = await estimateDietaryRecall({
       date,
-      recallText: recallText.trim(),
+      recallText,
       adherenceTier: normalizedTier,
       proteinTier: normalizedProtein,
       effectiveCalorieTarget: scaleEstimate.effectiveTarget,
@@ -177,7 +176,9 @@ export async function POST(request: Request) {
     });
   } catch (error) {
     console.error('[api/ai/dietary-recall POST] Erro ao estimar recordatório:', error);
-    const message = error instanceof Error ? error.message : 'Erro ao processar recordatório alimentar.';
-    return NextResponse.json({ error: message }, { status: 500 });
+    return NextResponse.json(
+      { error: 'Não foi possível estimar o recordatório alimentar no momento. Você pode salvar pela escala rápida.' },
+      { status: 500 },
+    );
   }
 }

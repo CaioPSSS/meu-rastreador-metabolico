@@ -1,16 +1,26 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { syncDailyLogFromMeals } from '@/lib/mealSync';
+import { requireApiAuth } from '@/lib/auth';
+import { mealItemPutSchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
 
 export async function PUT(
   request: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
+  { params }: { params: Promise<{ id: string }> },
 ) {
-  const { id } = await params;
-  try {
-    const body = await request.json();
-    const { amount, calories, protein, carbs, fat, fiber } = body;
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
 
+  const { id } = await params;
+  const json = await parseJsonBody(request);
+  if (!json.ok) return json.response;
+
+  const parsed = mealItemPutSchema.safeParse(json.data);
+  if (!parsed.success) {
+    return zodErrorResponse(parsed.error);
+  }
+
+  try {
     const item = await prisma.mealItem.findUnique({
       where: { id },
       include: { meal: true },
@@ -23,16 +33,15 @@ export async function PUT(
     const updatedItem = await prisma.mealItem.update({
       where: { id },
       data: {
-        ...(amount !== undefined ? { amount: Number(amount) } : {}),
-        ...(calories !== undefined ? { calories: Number(calories) } : {}),
-        ...(protein !== undefined ? { protein: Number(protein) } : {}),
-        ...(carbs !== undefined ? { carbs: Number(carbs) } : {}),
-        ...(fat !== undefined ? { fat: Number(fat) } : {}),
-        ...(fiber !== undefined ? { fiber: fiber !== null ? Number(fiber) : null } : {}),
+        ...(parsed.data.amount !== undefined ? { amount: parsed.data.amount } : {}),
+        ...(parsed.data.calories !== undefined ? { calories: parsed.data.calories } : {}),
+        ...(parsed.data.protein !== undefined ? { protein: parsed.data.protein } : {}),
+        ...(parsed.data.carbs !== undefined ? { carbs: parsed.data.carbs } : {}),
+        ...(parsed.data.fat !== undefined ? { fat: parsed.data.fat } : {}),
+        ...(parsed.data.fiber !== undefined ? { fiber: parsed.data.fiber } : {}),
       },
     });
 
-    // Sincronizar DailyLog
     await syncDailyLogFromMeals(item.meal.date);
 
     return NextResponse.json({ item: updatedItem });
@@ -44,8 +53,11 @@ export async function PUT(
 
 export async function DELETE(
   request: NextRequest,
-  { params }: { params: Promise<{ id: string }> }
+  { params }: { params: Promise<{ id: string }> },
 ) {
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
+
   const { id } = await params;
   try {
     const item = await prisma.mealItem.findUnique({
@@ -63,7 +75,6 @@ export async function DELETE(
       where: { id },
     });
 
-    // Sincronizar DailyLog
     await syncDailyLogFromMeals(mealDate);
 
     return NextResponse.json({ success: true });

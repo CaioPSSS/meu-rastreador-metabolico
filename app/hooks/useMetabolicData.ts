@@ -100,11 +100,12 @@ export function useMetabolicData(
   );
   const [logs, setLogs] = useState<Log[]>(initialLogs.map(normalizeLogRecord));
   const [insights, setInsights] = useState<string[]>(initialInsights);
-  const [loading, setLoading] = useState(initialSettings === null);
+  const [initialLoading, setInitialLoading] = useState(initialSettings === null);
+  const [isRefreshing, setIsRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function refresh() {
-    setLoading(true);
+    setIsRefreshing(true);
     try {
       const [resSetup, resLogs] = await Promise.all([
         fetch('/api/setup'),
@@ -133,7 +134,8 @@ export function useMetabolicData(
       console.error(cause);
       setError('Erro ao sincronizar os dados.');
     } finally {
-      setLoading(false);
+      setInitialLoading(false);
+      setIsRefreshing(false);
     }
   }
 
@@ -203,7 +205,8 @@ export function useMetabolicData(
     settings,
     logs,
     insights,
-    loading,
+    loading: initialLoading,
+    isRefreshing,
     error,
     refresh,
     setError,

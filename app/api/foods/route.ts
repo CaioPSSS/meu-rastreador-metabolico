@@ -1,11 +1,23 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { searchTacoFoods, CatalogFoodItem } from '@/lib/foodCatalog/search';
+import { requireApiAuth } from '@/lib/auth';
+import {
+  foodPostSchema,
+  getPrismaErrorCode,
+  parseJsonBody,
+  zodErrorResponse,
+} from '@/lib/validation';
 
 export async function GET(request: NextRequest) {
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
+
   const { searchParams } = new URL(request.url);
-  const query = searchParams.get('q') || '';
-  const limit = parseInt(searchParams.get('limit') || '30', 10);
+  const query = (searchParams.get('q') || '').slice(0, 120);
+  const rawLimit = parseInt(searchParams.get('limit') || '30', 10);
+  // Clamp estrito de limit (corrige ?limit=-1 retornando 94 itens e ?limit=abc retornando [])
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(200, rawLimit)) : 30;
 
   try {
     // 1. Buscar alimentos customizados no banco
@@ -13,13 +25,13 @@ export async function GET(request: NextRequest) {
       where: query.trim()
         ? {
             OR: [
-              { name: { contains: query, mode: 'insensitive' } },
-              { brand: { contains: query, mode: 'insensitive' } },
+              { name: { contains: query.trim(), mode: 'insensitive' } },
+              { brand: { contains: query.trim(), mode: 'insensitive' } },
             ],
           }
         : undefined,
       orderBy: { createdAt: 'desc' },
-      take: 20,
+      take: Math.min(50, limit),
     });
 
     const mappedCustom: CatalogFoodItem[] = customFoods.map((f) => ({
@@ -46,58 +58,53 @@ export async function GET(request: NextRequest) {
 
     return NextResponse.json({ foods: combined });
   } catch (err) {
-    console.error('[api/foods] Erro na busca:', err);
+    console.error('[api/foods GET] Erro na busca:', err);
     return NextResponse.json({ error: 'Erro ao buscar alimentos.' }, { status: 500 });
   }
 }
 
 export async function POST(request: NextRequest) {
+  const authError = requireApiAuth(request);
+  if (authError) return authError;
+
+  const json = await parseJsonBody(request);
+  if (!json.ok) return json.response;
+
+  const parsed = foodPostSchema.safeParse(json.data);
+  if (!parsed.success) {
+    return zodErrorResponse(parsed.error);
+  }
+
+  const data = parsed.data;
+  const cleanBarcode = data.barcode ? data.barcode.replace(/\D/g, '') || null : null;
+
   try {
-    const body = await request.json();
-    const {
-      name,
-      brand,
-      barcode,
-      servingSize,
-      servingUnit,
-      calories,
-      protein,
-      carbs,
-      fat,
-      fiber,
-      sodium,
-    } = body;
-
-    if (!name || calories === undefined || protein === undefined) {
-      return NextResponse.json(
-        { error: 'Nome, calorias e proteína são obrigatórios.' },
-        { status: 400 }
-      );
-    }
-
     const food = await prisma.foodItem.create({
       data: {
-        name: name.trim(),
-        brand: brand ? brand.trim() : 'Personalizado',
-        barcode: barcode ? barcode.trim() : null,
-        servingSize: Number(servingSize) || 100,
-        servingUnit: servingUnit || 'g',
-        calories: Number(calories) || 0,
-        protein: Number(protein) || 0,
-        carbs: Number(carbs) || 0,
-        fat: Number(fat) || 0,
-        fiber: fiber !== undefined && fiber !== '' ? Number(fiber) : null,
-        sodium: sodium !== undefined && sodium !== '' ? Number(sodium) : null,
+        name: data.name,
+        brand: data.brand && data.brand.length > 0 ? data.brand : 'Personalizado',
+        barcode: cleanBarcode,
+        servingSize: data.servingSize,
+        servingUnit: data.servingUnit,
+        calories: data.calories,
+        protein: data.protein,
+        carbs: data.carbs,
+        fat: data.fat,
+        fiber: data.fiber ?? null,
+        sodium: data.sodium ?? null,
         isCustom: true,
       },
     });
 
-    return NextResponse.json({ food });
+    return NextResponse.json({ food }, { status: 201 });
   } catch (err: unknown) {
-    console.error('[api/foods] Erro ao cadastrar alimento:', err);
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Erro ao cadastrar alimento.' },
-      { status: 500 }
-    );
+    if (getPrismaErrorCode(err) === 'P2002') {
+      return NextResponse.json(
+        { error: 'Já existe um alimento cadastrado com este código de barras.' },
+        { status: 409 },
+      );
+    }
+    console.error('[api/foods POST] Erro ao cadastrar alimento:', err);
+    return NextResponse.json({ error: 'Erro ao cadastrar alimento.' }, { status: 500 });
   }
 }
