@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { EXERCISE_EATBACK_FACTOR } from '@/lib/metabolicAlgo';
+import { getExerciseCalorieSummary } from '@/lib/metabolicAlgo';
 import { getWindowStartISODate } from '@/lib/dateUtils';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 import {
   computeScaleEstimate,
   normalizeAdherenceScaleConfig,
@@ -20,8 +20,9 @@ import { checkRateLimit } from '@/lib/rateLimit';
 export const maxDuration = 60;
 
 export async function POST(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const rateLimited = checkRateLimit(request, {
     scope: 'ai:dietary-recall',
@@ -46,15 +47,16 @@ export async function POST(request: NextRequest) {
   try {
     // Buscar contexto real do usuário em paralelo
     const [settings, dayLog, dayMeals, recentTrackedLogs, latestWeightLog, recentMeals] = await Promise.all([
-      prisma.userSettings.findUnique({ where: { id: 'singleton' } }),
-      prisma.dailyLog.findUnique({ where: { date } }),
+      prisma.userSettings.findUnique({ where: { userId } }),
+      prisma.dailyLog.findUnique({ where: { userId_date: { userId, date } } }),
       prisma.meal.findMany({
-        where: { date },
+        where: { userId, date },
         include: { items: true },
         orderBy: { order: 'asc' },
       }),
       prisma.dailyLog.findMany({
         where: {
+          userId,
           date: { gte: windowStart14 },
           loggingMode: 'tracked',
           caloriesConsumed: { not: null },
@@ -62,12 +64,13 @@ export async function POST(request: NextRequest) {
         orderBy: { date: 'desc' },
       }),
       prisma.dailyLog.findFirst({
-        where: { weight: { not: null } },
+        where: { userId, weight: { not: null } },
         orderBy: { date: 'desc' },
         select: { weight: true },
       }),
       prisma.meal.findMany({
         where: {
+          userId,
           date: { gte: windowStart14, not: date },
         },
         include: { items: true },
@@ -90,8 +93,8 @@ export async function POST(request: NextRequest) {
 
     const scaleEstimate = computeScaleEstimate({
       baseCalorieTarget: settings.currentCalorieTarget,
-      caloriesBurned: dayLog?.caloriesBurned ?? null,
-      eatbackFactor: EXERCISE_EATBACK_FACTOR,
+      caloriesBurned: getExerciseCalorieSummary(dayLog).dietCredit,
+      eatbackFactor: 1,
       adherenceTier: normalizedTier,
       proteinTier: normalizedProtein,
       baselineProteinG,

@@ -1,6 +1,6 @@
 'use client';
 
-import { EXERCISE_EATBACK_FACTOR } from '@/lib/metabolicAlgo';
+import { getExerciseCalorieSummary } from '@/lib/metabolicAlgo';
 import { Flame, Dumbbell, Wheat, Droplet, Activity } from 'lucide-react';
 interface MacroTotals {
   calories: number;
@@ -15,6 +15,8 @@ interface MacroSummaryBarProps {
   calorieTarget: number;
   userWeight?: number | null;
   caloriesBurned?: number | null;
+  grossCaloriesBurned?: number | null;
+  netCaloriesBurned?: number | null;
 }
 
 export default function MacroSummaryBar({
@@ -22,8 +24,15 @@ export default function MacroSummaryBar({
   calorieTarget,
   userWeight,
   caloriesBurned,
+  grossCaloriesBurned,
+  netCaloriesBurned,
 }: MacroSummaryBarProps) {
-  const exerciseBonus = Math.round((caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR);
+  const exercise = getExerciseCalorieSummary({
+    caloriesBurned,
+    grossCaloriesBurned,
+    netCaloriesBurned,
+  });
+  const exerciseBonus = exercise.dietCredit;
   const adjustedTarget = calorieTarget + exerciseBonus;
   
   const calPct = Math.min(Math.round((totals.calories / Math.max(adjustedTarget, 1)) * 100), 150);
@@ -79,9 +88,19 @@ export default function MacroSummaryBar({
             )}
           </div>
           {exerciseBonus > 0 && (
-            <div className="px-3 py-1.5 rounded-xl bg-orange-500/10 border border-orange-500/20 text-xs font-medium text-orange-300 flex items-center gap-1.5">
+            <div
+              className="px-3 py-1.5 rounded-xl bg-orange-500/10 border border-orange-500/20 text-xs font-medium text-orange-300 flex items-center gap-1.5"
+              title={
+                exercise.isNetCalibrated
+                  ? `Gasto do Treino (Bruto): ${exercise.grossCalories} kcal · Crédito Líquido na Dieta: +${exerciseBonus} kcal`
+                  : `Gasto do Treino (Bruto): ${exercise.grossCalories} kcal · Crédito estimado (65%): +${exerciseBonus} kcal`
+              }
+            >
               <Activity className="h-3.5 w-3.5" />
-              <span>+{exerciseBonus} kcal exercício</span>
+              <span>
+                +{exerciseBonus} kcal líquido
+                {exercise.grossCalories > exerciseBonus ? ` (${exercise.grossCalories} bruto)` : ''}
+              </span>
             </div>
           )}
         </div>

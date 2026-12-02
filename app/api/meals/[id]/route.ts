@@ -1,15 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { syncDailyLogFromMeals } from '@/lib/mealSync';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 import { getPrismaErrorCode, mealPutSchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
 
 export async function PUT(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const { id } = await params;
   if (!id || id.startsWith('virtual:')) {
@@ -26,7 +27,7 @@ export async function PUT(
 
   try {
     const meal = await prisma.meal.update({
-      where: { id },
+      where: { id, userId },
       data: {
         ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
         ...(parsed.data.order !== undefined ? { order: parsed.data.order } : {}),
@@ -47,8 +48,9 @@ export async function DELETE(
   request: NextRequest,
   { params }: { params: Promise<{ id: string }> },
 ) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const { id } = await params;
   if (!id || id.startsWith('virtual:')) {
@@ -56,8 +58,8 @@ export async function DELETE(
   }
 
   try {
-    const meal = await prisma.meal.findUnique({
-      where: { id },
+    const meal = await prisma.meal.findFirst({
+      where: { id, userId },
       select: { date: true },
     });
 
@@ -66,10 +68,10 @@ export async function DELETE(
     }
 
     await prisma.meal.delete({
-      where: { id },
+      where: { id, userId },
     });
 
-    await syncDailyLogFromMeals(meal.date);
+    await syncDailyLogFromMeals(userId, meal.date);
 
     return NextResponse.json({ success: true });
   } catch (err: unknown) {

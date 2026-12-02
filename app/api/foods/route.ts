@@ -5,7 +5,7 @@ import {
   normalizeSearchText,
   CatalogFoodItem,
 } from '@/lib/foodCatalog/search';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 import {
   foodPostSchema,
   getPrismaErrorCode,
@@ -14,8 +14,9 @@ import {
 } from '@/lib/validation';
 
 export async function GET(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const { searchParams } = new URL(request.url);
   const query = (searchParams.get('q') || '').slice(0, 120);
@@ -30,8 +31,9 @@ export async function GET(request: NextRequest) {
 
     let mappedCustom: CatalogFoodItem[] = [];
     if (shouldFetchCustom) {
-      // Busca itens customizados e filtra com normalização de acentos em JS (AUD-P2-11)
+      // Busca itens customizados do usuário e filtra com normalização de acentos em JS (AUD-P2-11)
       const customFoods = await prisma.foodItem.findMany({
+        where: { userId },
         orderBy: { createdAt: 'desc' },
         take: 150,
       });
@@ -78,8 +80,9 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const json = await parseJsonBody(request);
   if (!json.ok) return json.response;
@@ -95,6 +98,7 @@ export async function POST(request: NextRequest) {
   try {
     const food = await prisma.foodItem.create({
       data: {
+        userId,
         name: data.name,
         brand: data.brand && data.brand.length > 0 ? data.brand : 'Personalizado',
         barcode: cleanBarcode,

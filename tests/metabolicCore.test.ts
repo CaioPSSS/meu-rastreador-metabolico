@@ -19,7 +19,8 @@ import { getLocalISODate, shiftISODate } from '@/lib/dateUtils';
 
 function makeSettings(overrides: Partial<UserSettings> = {}): UserSettings {
   return {
-    id: 'singleton',
+    id: 'settings_1',
+    userId: 'user_1',
     age: 30,
     height: 178,
     gender: 'M',
@@ -39,10 +40,22 @@ function makeSettings(overrides: Partial<UserSettings> = {}): UserSettings {
 
 function makeLog(overrides: Partial<DailyLog> & { date: string }): DailyLog {
   return {
+    id: `log_${overrides.date}`,
+    userId: 'user_1',
     weight: 80,
     caloriesConsumed: 2000,
     caloriesBurned: 0,
+    grossCaloriesBurned: null,
+    netCaloriesBurned: null,
+    bmrDeductedCalories: null,
     trainingType: 'Descanso',
+    workoutTitle: null,
+    workoutDurationMin: null,
+    workoutSessionRpe: null,
+    workoutSource: null,
+    workoutSyncVersion: null,
+    workoutActivities: null,
+    workoutSyncedAt: null,
     sleepHours: 7.5,
     waterIntake: 2800,
     stressLevel: 2,

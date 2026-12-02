@@ -29,9 +29,9 @@ export function proxy(request: NextRequest) {
     return NextResponse.next();
   }
 
-  // Redirecionar usuário já autenticado que tentar acessar /login
+  // Redirecionar usuário já autenticado que tentar acessar /login (exceto após logout forçado)
   if (pathname === '/login') {
-    if (isAuthenticated) {
+    if (isAuthenticated && !request.nextUrl.searchParams.has('loggedOut')) {
       return NextResponse.redirect(new URL('/', request.url));
     }
     return NextResponse.next();

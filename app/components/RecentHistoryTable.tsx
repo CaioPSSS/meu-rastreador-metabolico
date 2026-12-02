@@ -2,6 +2,7 @@
 
 import { Log } from '@/app/hooks/useMetabolicData';
 import { formatDateBR } from '@/lib/chartUtils';
+import { getExerciseCalorieSummary } from '@/lib/metabolicAlgo';
 import { CheckCircle2, AlertTriangle, Edit2, History } from 'lucide-react';
 import {
   LOGGING_MODE_META,
@@ -48,6 +49,7 @@ export default function RecentHistoryTable({
     const isEstimated = isEstimatedLoggingMode(mode);
     const adherenceMeta = getAdherenceTierMeta(log.adherenceTier);
     const isComplete = log.weight !== null && log.caloriesConsumed !== null;
+    const exercise = getExerciseCalorieSummary(log);
 
     let weightDelta: number | null = null;
     if (log.weight !== null) {
@@ -60,7 +62,7 @@ export default function RecentHistoryTable({
       }
     }
 
-    return { log, mode, isEstimated, adherenceMeta, isComplete, weightDelta };
+    return { log, mode, isEstimated, adherenceMeta, isComplete, weightDelta, exercise };
   });
 
   return (
@@ -189,7 +191,7 @@ export default function RecentHistoryTable({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-700/40">
-            {enriched.map(({ log, mode, isEstimated, adherenceMeta, isComplete, weightDelta }) => (
+            {enriched.map(({ log, mode, isEstimated, adherenceMeta, isComplete, weightDelta, exercise }) => (
               <tr key={log.date} className="hover:bg-slate-700/20 transition-colors group">
                 <td className="p-4 font-medium text-slate-200 sticky left-0 bg-[#0d1527] group-hover:bg-[#121c32] z-10 transition-colors shadow-[4px_0_10px_rgba(0,0,0,0.1)]">
                   <div className="flex items-center gap-2.5">
@@ -265,9 +267,16 @@ export default function RecentHistoryTable({
                 </td>
 
                 <td className="p-4">
-                  <span className={`px-3 py-1 text-xs font-medium rounded-full border ${PILL_COLORS[log.trainingType] || PILL_COLORS['Descanso']}`}>
-                    {log.trainingType}
-                  </span>
+                  <div className="flex flex-col gap-1">
+                    <span className={`px-3 py-1 text-xs font-medium rounded-full border w-fit ${PILL_COLORS[log.trainingType] || PILL_COLORS['Descanso']}`}>
+                      {log.trainingType}
+                    </span>
+                    {exercise.grossCalories > 0 && (
+                      <span className="text-[11px] text-orange-300">
+                        {exercise.grossCalories} bruto · +{exercise.dietCredit} liq.
+                      </span>
+                    )}
+                  </div>
                 </td>
 
                 <td className="p-4">

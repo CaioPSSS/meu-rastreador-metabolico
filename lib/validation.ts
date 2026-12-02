@@ -27,7 +27,28 @@ const optionalNullableNumber = (min: number, max: number) =>
   );
 
 export const loginBodySchema = z.object({
+  email: z.string().trim().email('E-mail inválido.').max(200),
   password: z.string().min(1, 'Senha obrigatória.').max(256),
+});
+
+export const setupOwnerBodySchema = z.object({
+  name: z.string().trim().min(2, 'Informe seu nome (mínimo 2 caracteres).').max(120),
+  email: z.string().trim().email('Informe um e-mail válido.').max(200),
+  password: z.string().min(6, 'A nova senha pessoal deve ter pelo menos 6 caracteres.').max(256),
+  serverPassword: z.string().min(1, 'Informe a senha atual do servidor (APP_PASSWORD).').max(256),
+});
+
+export const createUserBodySchema = z.object({
+  name: z.string().trim().min(2, 'Informe o nome (mínimo 2 caracteres).').max(120),
+  email: z.string().trim().email('Informe um e-mail válido.').max(200),
+  password: z.string().min(6, 'A senha inicial deve ter pelo menos 6 caracteres.').max(256),
+});
+
+export const patchUserBodySchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  isActive: z.boolean().optional(),
+  currentPassword: z.string().min(1).max(256).optional(),
+  newPassword: z.string().min(6, 'A nova senha deve ter pelo menos 6 caracteres.').max(256).optional(),
 });
 
 export const setupPostSchema = z.object({
@@ -206,17 +227,36 @@ export const imageAiPostSchema = z.object({
   mealName: z.string().trim().max(80).optional(),
 });
 
+export const trainerActivityItemSchema = z.object({
+  id: z.string().trim().max(120).optional(),
+  kind: z.string().trim().max(60).optional(),
+  title: z.string().trim().max(240).nullable().optional(),
+  durationMinutes: optionalNullableNumber(0, 1440),
+  grossCaloriesBurned: optionalNullableNumber(0, 10000),
+  netCaloriesBurned: optionalNullableNumber(0, 10000),
+  caloriesSource: z.string().trim().max(60).nullable().optional(),
+});
+
 export const trainerActivityPostSchema = z.object({
+  schemaVersion: z.coerce.number().int().min(1).max(10).optional(),
+  syncMode: z.string().trim().max(60).optional(),
+  sourceApp: z.string().trim().max(80).optional(),
+  userEmail: z.string().trim().max(200).nullable().optional(),
+  athleteProfileId: z.string().trim().max(120).nullable().optional(),
   date: isoDateSchema,
   caloriesBurned: optionalNullableNumber(0, 10000),
-  trainingType: z.string().trim().min(1).max(60).optional(),
-  workoutTitle: z.string().trim().max(120).optional(),
+  grossCaloriesBurned: optionalNullableNumber(0, 10000),
+  netCaloriesBurned: optionalNullableNumber(0, 10000),
+  bmrDeductedCalories: optionalNullableNumber(0, 5000),
+  trainingType: z.string().trim().min(1).max(60).nullable().optional(),
+  workoutTitle: z.string().trim().max(240).nullable().optional(),
   durationMinutes: optionalNullableNumber(0, 1440),
   durationMin: optionalNullableNumber(0, 1440),
-  sessionRpe: optionalNullableNumber(1, 10),
+  sessionRpe: optionalNullableNumber(0, 10),
   sleepHours: optionalNullableNumber(0, 24),
-  bodyWeightKg: optionalNullableNumber(20, 350),
-  stressLevel: optionalNullableNumber(1, 5),
+  bodyWeightKg: optionalNullableNumber(0, 350),
+  stressLevel: optionalNullableNumber(0, 5),
+  activities: z.array(trainerActivityItemSchema).max(30).nullable().optional(),
 });
 
 /**

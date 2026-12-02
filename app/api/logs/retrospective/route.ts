@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { Prisma } from '@prisma/client';
 import { prisma } from '@/lib/prisma';
-import { EXERCISE_EATBACK_FACTOR } from '@/lib/metabolicAlgo';
+import { getExerciseCalorieSummary } from '@/lib/metabolicAlgo';
 import { getWindowStartISODate, isValidCalendarISODate } from '@/lib/dateUtils';
 import { syncDailyLogFromMeals } from '@/lib/mealSync';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 import {
   LoggingMode,
   computeScaleEstimate,
@@ -20,8 +20,9 @@ import { parseJsonBody, retrospectivePostSchema, zodErrorResponse } from '@/lib/
  * NÃO dispara recálculo de meta (Portão Semanal Único — AUD-P0-04).
  */
 export async function POST(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const json = await parseJsonBody(request);
   if (!json.ok) return json.response;
@@ -34,7 +35,7 @@ export async function POST(request: NextRequest) {
   const rawEntries = 'entries' in parsed.data ? parsed.data.entries : [parsed.data];
 
   try {
-    const settings = await prisma.userSettings.findUnique({ where: { id: 'singleton' } });
+    const settings = await prisma.userSettings.findUnique({ where: { userId } });
     if (!settings) {
       return NextResponse.json({ error: 'Configurações do usuário não encontradas.' }, { status: 400 });
     }
@@ -47,6 +48,7 @@ export async function POST(request: NextRequest) {
     const [recentTrackedLogs, recentWeightLog, existingLogs, existingMeals] = await Promise.all([
       prisma.dailyLog.findMany({
         where: {
+          userId,
           date: { gte: windowStart14 },
           loggingMode: 'tracked',
           proteinConsumed: { not: null },
@@ -54,15 +56,15 @@ export async function POST(request: NextRequest) {
         select: { proteinConsumed: true },
       }),
       prisma.dailyLog.findFirst({
-        where: { weight: { not: null } },
+        where: { userId, weight: { not: null } },
         orderBy: { date: 'desc' },
         select: { weight: true },
       }),
       prisma.dailyLog.findMany({
-        where: { date: { in: uniqueDates } },
+        where: { userId, date: { in: uniqueDates } },
       }),
       prisma.meal.findMany({
-        where: { date: { in: uniqueDates } },
+        where: { userId, date: { in: uniqueDates } },
         include: { items: true },
       }),
     ]);
@@ -107,8 +109,8 @@ export async function POST(request: NextRequest) {
 
       const scaleFallback = computeScaleEstimate({
         baseCalorieTarget: settings.currentCalorieTarget,
-        caloriesBurned: existingLog?.caloriesBurned ?? null,
-        eatbackFactor: EXERCISE_EATBACK_FACTOR,
+        caloriesBurned: getExerciseCalorieSummary(existingLog).dietCredit,
+        eatbackFactor: 1,
         adherenceTier,
         proteinTier,
         baselineProteinG,
@@ -204,7 +206,7 @@ export async function POST(request: NextRequest) {
           : Prisma.JsonNull;
 
       return prisma.dailyLog.upsert({
-        where: { date: entry.date },
+        where: { userId_date: { userId, date: entry.date } },
         update: {
           caloriesConsumed: totalCaloriesConsumed,
           proteinConsumed: totalProteinConsumed,
@@ -219,6 +221,7 @@ export async function POST(request: NextRequest) {
           recallBreakdown: recallBreakdownValue,
         },
         create: {
+          userId,
           date: entry.date,
           trainingType: 'Descanso',
           caloriesConsumed: totalCaloriesConsumed,
@@ -255,8 +258,9 @@ export async function POST(request: NextRequest) {
  * Remove os metadados retrospectivos de uma data e ressincroniza apenas com as refeições pesadas.
  */
 export async function DELETE(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   try {
     const { searchParams } = new URL(request.url);
@@ -266,13 +270,13 @@ export async function DELETE(request: NextRequest) {
       return NextResponse.json({ error: 'Parâmetro date inválido (YYYY-MM-DD).' }, { status: 400 });
     }
 
-    const existing = await prisma.dailyLog.findUnique({ where: { date } });
+    const existing = await prisma.dailyLog.findUnique({ where: { userId_date: { userId, date } } });
     if (!existing) {
       return NextResponse.json({ success: true });
     }
 
     await prisma.dailyLog.update({
-      where: { date },
+      where: { userId_date: { userId, date } },
       data: {
         loggingMode: 'tracked',
         adherenceTier: null,
@@ -286,7 +290,7 @@ export async function DELETE(request: NextRequest) {
       },
     });
 
-    await syncDailyLogFromMeals(date);
+    await syncDailyLogFromMeals(userId, date);
 
     return NextResponse.json({ success: true });
   } catch (error) {

@@ -49,7 +49,7 @@ REGRAS OBRIGATÓRIAS:
 4. Estabilidade: em "maintenance", se |tendência semanal| <= 0.10 kg/semana, mantenha a meta. Em "loss" ou "gain", se a tendência já estiver dentro de ±0.10 kg/semana ou 50% da taxa desejada (no sinal correto), mantenha a meta.
 5. Justifique em exatamente 2 frases, citando os números específicos que motivaram a decisão.
 6. Retorne APENAS JSON válido, sem markdown, sem texto adicional fora do JSON.
-7. O usuário recebe bônus diário de 65% das calorias de exercício (eat-back). O TDEE BASE empírico já desconta esse eat-back médio — avalie sempre ajustes sobre a meta BASE (sem exercício).
+7. O usuário recebe crédito líquido de exercício na dieta (netCaloriesBurned do Sync v2, já descontando 1.0 MET basal, ou fallback de 65% em registros manuais legados). O TDEE BASE empírico já desconta esse crédito líquido médio — avalie sempre ajustes sobre a meta BASE (sem exercício).
 8. Considere a proporção de dias exatos (pesados) vs. estimados/retrospectivos e a incerteza propagada σ_I. Quando estagnação ou ganho coincidir com fugas alimentares (minor_deviation, off_diet ou binge), trate como desvio comportamental e NÃO reduza a meta base por falsa queda metabólica.`;
 
 // ---------------------------------------------------------------------------
@@ -145,16 +145,20 @@ export function parseArbiterResponse(rawContent: string): AiArbitrationResponse 
 // runRecalibration — Portão Semanal Único de Recalibração
 // ---------------------------------------------------------------------------
 
-export async function runRecalibration(apiKey: string): Promise<{
+export async function runRecalibration(
+  apiKey: string,
+  userId: string,
+): Promise<{
   result: RecalibrationResult;
   signals: MotorSignals;
   weekSummary: WeekSummary;
 }> {
-  // 1. Buscar dados
+  // 1. Buscar dados isolados por usuário
   const [logs, settings, recentReports] = await Promise.all([
-    prisma.dailyLog.findMany({ orderBy: { date: 'desc' }, take: 28 }),
-    prisma.userSettings.findUnique({ where: { id: 'singleton' } }),
+    prisma.dailyLog.findMany({ where: { userId }, orderBy: { date: 'desc' }, take: 28 }),
+    prisma.userSettings.findUnique({ where: { userId } }),
     prisma.aiReport.findMany({
+      where: { userId },
       orderBy: { createdAt: 'desc' },
       take: 3,
       select: { weekSummary: true, createdAt: true },
@@ -359,7 +363,7 @@ export async function runRecalibration(apiKey: string): Promise<{
   const appliedDate = new Date();
   await prisma.$transaction([
     prisma.userSettings.update({
-      where: { id: 'singleton' },
+      where: { userId },
       data: {
         currentCalorieTarget: result.newTarget,
         previousCalorieTarget: settings.currentCalorieTarget,
@@ -369,6 +373,7 @@ export async function runRecalibration(apiKey: string): Promise<{
     }),
     prisma.targetHistory.create({
       data: {
+        userId,
         previousTarget: settings.currentCalorieTarget,
         newTarget: result.newTarget,
         delta: result.delta,

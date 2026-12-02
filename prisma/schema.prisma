@@ -8,8 +8,35 @@ generator client {
   provider = "prisma-client-js"
 }
 
+enum UserRole {
+  owner
+  member
+}
+
+model AppUser {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         UserRole @default(member)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  settings        UserSettings?
+  targetHistories TargetHistory[]
+  dailyLogs       DailyLog[]
+  workoutSessions WorkoutSession[]
+  aiReports       AiReport[]
+  foodItems       FoodItem[]
+  meals           Meal[]
+  mealItems       MealItem[]
+}
+
 model UserSettings {
-  id                    String    @id @default("singleton")
+  id                    String    @id @default(cuid())
+  userId                String    @unique
+  user                  AppUser   @relation(fields: [userId], references: [id], onDelete: Cascade)
   age                   Int
   height                Float     // em cm
   gender                String    // "M" ou "F"
@@ -27,6 +54,8 @@ model UserSettings {
 
 model TargetHistory {
   id             String   @id @default(cuid())
+  userId         String
+  user           AppUser  @relation(fields: [userId], references: [id], onDelete: Cascade)
   previousTarget Int?
   newTarget      Int
   delta          Int
@@ -36,23 +65,36 @@ model TargetHistory {
   reasoning      String?  @db.Text
   createdAt      DateTime @default(now())
 
-  @@index([createdAt(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc)])
 }
 
 model DailyLog {
-  date               String   @id // Formato ISO "YYYY-MM-DD" (evita problemas de timezone)
-  weight             Float?   // Peso em kg (opcional)
-  caloriesConsumed   Int?     // Calorias ingeridas totais (exatas ou estimadas)
-  caloriesBurned     Int?     // Calorias gastas com exercícios (opcional)
-  trainingType       String   // "Descanso", "Musculação", "Corrida", "Híbrido", ("Livre" legado)
-  sleepHours         Float?   // Horas de sono reportadas
-  waterIntake        Int?     // Água ingerida em ml
-  stressLevel        Int?     // Nível subjetivo de estresse 1-5
-  mood               String?  // Humor diário
-  proteinConsumed    Int?     // Proteína consumida total em gramas
-  carbsConsumed      Int?     // Carboidratos consumidos totais em gramas
-  fatConsumed        Int?     // Gorduras consumidas totais em gramas
-  waistCircumference Float?   // Circunferência da cintura em cm
+  id                  String    @id @default(cuid())
+  userId              String
+  user                AppUser   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  date                String    // Formato ISO "YYYY-MM-DD" (evita problemas de timezone)
+  weight              Float?    // Peso em kg (opcional)
+  caloriesConsumed    Int?      // Calorias ingeridas totais (exatas ou estimadas)
+  caloriesBurned      Int?      // Calorias gastas com exercícios (bruto 1:1 para exibição)
+  grossCaloriesBurned Int?      // Sync v2: gasto bruto total da sessão
+  netCaloriesBurned   Int?      // Sync v2: gasto líquido descontando 1.0 MET basal
+  bmrDeductedCalories Int?      // Sync v2: kcal basais descontadas (gross - net)
+  trainingType        String    // "Descanso", "Musculação", "Corrida", "Híbrido", ("Livre" legado)
+  workoutTitle        String?   // Sync v2: título consolidado do treino
+  workoutDurationMin  Int?      // Sync v2: duração total em minutos
+  workoutSessionRpe   Float?    // Sync v2: RPE da sessão
+  workoutSource       String?   // "Personal-Trainer" | "manual"
+  workoutSyncVersion  Int?      // 1 | 2
+  workoutActivities   Json?     // Sync v2: detalhamento das atividades consolidadas do dia
+  workoutSyncedAt     DateTime? // Timestamp da última sincronização de treino
+  sleepHours          Float?    // Horas de sono reportadas
+  waterIntake         Int?      // Água ingerida em ml
+  stressLevel         Int?      // Nível subjetivo de estresse 1-5
+  mood                String?   // Humor diário
+  proteinConsumed     Int?      // Proteína consumida total em gramas
+  carbsConsumed       Int?      // Carboidratos consumidos totais em gramas
+  fatConsumed         Int?      // Gorduras consumidas totais em gramas
+  waistCircumference  Float?    // Circunferência da cintura em cm
 
   // Metadados de Registro Retrospectivo & Confiabilidade
   loggingMode              String  @default("tracked") // "tracked" | "vision_estimated" | "partial_completed" | "retrospective_recall" | "retrospective_scale" | "untracked"
@@ -67,24 +109,34 @@ model DailyLog {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @default(now()) @updatedAt
+
+  @@unique([userId, date])
+  @@index([userId, date(sort: Desc)])
 }
 
 model WorkoutSession {
-  id             String   @id @default(cuid())
-  date           String   // "YYYY-MM-DD" compatível com DailyLog
-  trainingType   String   // "Musculação" | "Corrida" | "Híbrido" | etc.
-  workoutTitle   String?  // Título da sessão (ex: "Treino A - Peito/Tríceps")
-  caloriesBurned Int      // kcal estimadas desta sessão
-  durationMin    Int?     // Duração em minutos
-  sessionRpe     Float?   // Esforço percebido 1-10
-  source         String   @default("trainer_webhook")
-  createdAt      DateTime @default(now())
+  id                  String   @id @default(cuid())
+  userId              String
+  user                AppUser  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  date                String   // "YYYY-MM-DD" compatível com DailyLog
+  externalActivityId  String?  // ID opcional da atividade no Personal Trainer
+  trainingType        String   // "Musculação" | "Corrida" | "Híbrido" | etc.
+  workoutTitle        String?  // Título da sessão
+  caloriesBurned      Int      // kcal brutas desta sessão
+  grossCaloriesBurned Int?     // kcal brutas (Sync v2)
+  netCaloriesBurned   Int?     // kcal líquidas descontando basal (Sync v2)
+  durationMin         Int?     // Duração em minutos
+  sessionRpe          Float?   // Esforço percebido 1-10
+  source              String   @default("trainer_webhook")
+  createdAt           DateTime @default(now())
 
-  @@index([date])
+  @@index([userId, date])
 }
 
 model AiReport {
   id        String   @id @default(cuid())
+  userId    String
+  user      AppUser  @relation(fields: [userId], references: [id], onDelete: Cascade)
   createdAt DateTime @default(now())
   content   String   @db.Text
   isRead    Boolean  @default(false)
@@ -96,15 +148,17 @@ model AiReport {
   // Decisão de recalibração — rastreabilidade e exibição no dashboard
   recalibration Json? // RecalibrationResult: decisão da IA árbitro + reasoning
 
-  @@index([createdAt(sort: Desc)])
-  @@index([isRead, createdAt(sort: Desc)])
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, isRead, createdAt(sort: Desc)])
 }
 
 model FoodItem {
   id          String     @id @default(cuid())
+  userId      String
+  user        AppUser    @relation(fields: [userId], references: [id], onDelete: Cascade)
   name        String     // Ex: "Peito de frango grelhado"
   brand       String?    // Ex: "TACO", "Sadia", "Nestlé", "Caseiro"
-  barcode     String?    @unique // Código de barras EAN-13 / UPC
+  barcode     String?    // Código de barras EAN-13 / UPC (único por usuário)
   servingSize Float      @default(100) // Tamanho da porção de referência (ex: 100)
   servingUnit String     @default("g") // "g", "ml", "un", "fatia", "colher"
   calories    Float      // Calorias na porção de referência (kcal)
@@ -118,11 +172,15 @@ model FoodItem {
 
   mealItems MealItem[]
 
-  @@index([name])
+  @@unique([userId, barcode])
+  @@index([userId, name])
+  @@index([barcode])
 }
 
 model Meal {
   id        String     @id @default(cuid())
+  userId    String
+  user      AppUser    @relation(fields: [userId], references: [id], onDelete: Cascade)
   date      String     // "YYYY-MM-DD" compatível com DailyLog
   name      String     // "Café da Manhã", "Almoço", "Lanche da Tarde", "Jantar", etc.
   order     Int        @default(0)
@@ -131,13 +189,15 @@ model Meal {
 
   items MealItem[]
 
-  @@index([date])
+  @@index([userId, date])
 }
 
 model MealItem {
-  id     String @id @default(cuid())
+  id     String  @id @default(cuid())
+  userId String
+  user   AppUser @relation(fields: [userId], references: [id], onDelete: Cascade)
   mealId String
-  meal   Meal   @relation(fields: [mealId], references: [id], onDelete: Cascade)
+  meal   Meal    @relation(fields: [mealId], references: [id], onDelete: Cascade)
 
   foodItemId String?
   foodItem   FoodItem? @relation(fields: [foodItemId], references: [id], onDelete: SetNull)
@@ -158,4 +218,5 @@ model MealItem {
 
   @@index([mealId])
   @@index([foodItemId])
+  @@index([userId])
 }

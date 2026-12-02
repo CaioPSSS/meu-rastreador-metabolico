@@ -2,21 +2,25 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { generateInsights } from '@/lib/metabolicAlgo';
 import { syncDailyLogFromMeals } from '@/lib/mealSync';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 import { dailyLogPostSchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
 
 export async function GET(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   try {
-    const logs = await prisma.dailyLog.findMany({
-      orderBy: { date: 'desc' },
-      take: 90,
-    });
+    const [logs, settings] = await Promise.all([
+      prisma.dailyLog.findMany({
+        where: { userId },
+        orderBy: { date: 'desc' },
+        take: 90,
+      }),
+      prisma.userSettings.findUnique({ where: { userId } }),
+    ]);
 
-    const settings = await prisma.userSettings.findMany();
-    const insights = generateInsights(logs, settings);
+    const insights = generateInsights(logs, settings ? [settings] : []);
 
     return NextResponse.json({ logs, insights });
   } catch (error) {
@@ -26,8 +30,9 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const json = await parseJsonBody(request);
   if (!json.ok) return json.response;
@@ -63,11 +68,35 @@ export async function POST(request: NextRequest) {
         ? Math.round(stressLevel)
         : stressLevel;
 
+    // Preserva os metadados Sync v2 (netCaloriesBurned / workoutSource) se o formulário diário
+    // reenviar o mesmo gasto que já veio do Personal Trainer ao atualizar apenas peso/água/sono.
+    const existing = await prisma.dailyLog.findUnique({
+      where: { userId_date: { userId, date } },
+      select: { caloriesBurned: true, workoutSource: true },
+    });
+
+    const isCaloriesManuallyChanged =
+      roundedCaloriesBurned !== undefined &&
+      roundedCaloriesBurned !== (existing?.caloriesBurned ?? null);
+
+    const workoutOverrideFields = isCaloriesManuallyChanged
+      ? {
+          caloriesBurned: roundedCaloriesBurned,
+          grossCaloriesBurned: roundedCaloriesBurned,
+          netCaloriesBurned: null,
+          bmrDeductedCalories: null,
+          workoutSource: 'manual',
+          workoutSyncVersion: 1,
+        }
+      : roundedCaloriesBurned !== undefined
+        ? { caloriesBurned: roundedCaloriesBurned }
+        : {};
+
     await prisma.dailyLog.upsert({
-      where: { date },
+      where: { userId_date: { userId, date } },
       update: {
         ...(weight !== undefined ? { weight } : {}),
-        ...(roundedCaloriesBurned !== undefined ? { caloriesBurned: roundedCaloriesBurned } : {}),
+        ...workoutOverrideFields,
         ...(trainingType !== undefined ? { trainingType } : {}),
         ...(sleepHours !== undefined ? { sleepHours } : {}),
         ...(roundedWaterIntake !== undefined ? { waterIntake: roundedWaterIntake } : {}),
@@ -76,9 +105,12 @@ export async function POST(request: NextRequest) {
         ...(waistCircumference !== undefined ? { waistCircumference } : {}),
       },
       create: {
+        userId,
         date,
         weight: weight ?? null,
         caloriesBurned: roundedCaloriesBurned ?? null,
+        grossCaloriesBurned: roundedCaloriesBurned ?? null,
+        workoutSource: roundedCaloriesBurned ? 'manual' : null,
         trainingType: trainingType ?? 'Descanso',
         sleepHours: sleepHours ?? null,
         waterIntake: roundedWaterIntake ?? null,
@@ -89,7 +121,7 @@ export async function POST(request: NextRequest) {
     });
 
     // Sincroniza calorias e proteínas das refeições (sem disparar recálculo de meta — Portão Semanal Único)
-    await syncDailyLogFromMeals(date);
+    await syncDailyLogFromMeals(userId, date);
 
     return NextResponse.json({ success: true });
   } catch (error) {

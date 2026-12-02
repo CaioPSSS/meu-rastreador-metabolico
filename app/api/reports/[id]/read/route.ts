@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 import { getPrismaErrorCode } from '@/lib/validation';
 
 interface RouteParams {
@@ -8,8 +8,9 @@ interface RouteParams {
 }
 
 export async function POST(request: NextRequest, { params }: RouteParams) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   try {
     const { id } = await params;
@@ -17,10 +18,13 @@ export async function POST(request: NextRequest, { params }: RouteParams) {
       return NextResponse.json({ error: 'ID de relatório inválido.' }, { status: 400 });
     }
 
-    await prisma.aiReport.update({
-      where: { id },
+    const result = await prisma.aiReport.updateMany({
+      where: { id, userId },
       data: { isRead: true },
     });
+    if (result.count === 0) {
+      return NextResponse.json({ error: 'Relatório não encontrado.' }, { status: 404 });
+    }
 
     return NextResponse.json({ success: true });
   } catch (error) {

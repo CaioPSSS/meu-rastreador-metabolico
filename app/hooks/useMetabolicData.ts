@@ -14,12 +14,26 @@ import {
   normalizeProteinTier,
 } from '@/lib/retrospectiveConfig';
 
+export interface CurrentUser {
+  id: string;
+  email: string;
+  name: string;
+  role: 'owner' | 'member';
+}
+
 export interface Log {
   date: string;
   weight: number | null;
   caloriesConsumed: number | null;
   caloriesBurned: number | null;
+  grossCaloriesBurned?: number | null;
+  netCaloriesBurned?: number | null;
+  bmrDeductedCalories?: number | null;
   trainingType: string;
+  workoutTitle?: string | null;
+  workoutDurationMin?: number | null;
+  workoutSource?: string | null;
+  workoutSyncVersion?: number | null;
   sleepHours: number | null;
   waterIntake: number | null;
   stressLevel: number | null;
@@ -78,6 +92,13 @@ export interface LogFormState {
 function normalizeLogRecord(raw: Log): Log {
   return {
     ...raw,
+    grossCaloriesBurned: raw.grossCaloriesBurned ?? raw.caloriesBurned ?? null,
+    netCaloriesBurned: raw.netCaloriesBurned ?? null,
+    bmrDeductedCalories: raw.bmrDeductedCalories ?? null,
+    workoutTitle: raw.workoutTitle ?? null,
+    workoutDurationMin: raw.workoutDurationMin ?? null,
+    workoutSource: raw.workoutSource ?? null,
+    workoutSyncVersion: raw.workoutSyncVersion ?? null,
     loggingMode: normalizeLoggingMode(raw.loggingMode),
     adherenceTier: normalizeAdherenceTier(raw.adherenceTier),
     proteinTier: normalizeProteinTier(raw.proteinTier),
@@ -116,6 +137,13 @@ export function useMetabolicData(
         fetch('/api/setup'),
         fetch('/api/logs'),
       ]);
+
+      if (resSetup.status === 401 || resLogs.status === 401) {
+        if (typeof window !== 'undefined') {
+          window.location.href = '/api/auth/logout';
+        }
+        return;
+      }
 
       if (!resSetup.ok || !resLogs.ok) {
         throw new Error('Falha ao carregar os dados.');
@@ -157,13 +185,20 @@ export function useMetabolicData(
   async function addLog(logForm: LogFormState) {
     // Preservar caloriesConsumed, proteinConsumed e metadados retrospectivos do log existente
     const existingLog = logs.find((l) => l.date === logForm.date);
+    const nextCaloriesBurned = logForm.caloriesBurned ? Math.round(Number(logForm.caloriesBurned)) : null;
+    const sameBurned = nextCaloriesBurned === (existingLog?.caloriesBurned ?? null);
 
     const optimisticLog: Log = {
       date: logForm.date,
       weight: logForm.weight ? Number(logForm.weight) : null,
       caloriesConsumed: existingLog?.caloriesConsumed ?? null,
-      caloriesBurned: logForm.caloriesBurned ? Number(logForm.caloriesBurned) : null,
+      caloriesBurned: nextCaloriesBurned,
+      grossCaloriesBurned: nextCaloriesBurned,
+      netCaloriesBurned: sameBurned ? (existingLog?.netCaloriesBurned ?? null) : null,
+      bmrDeductedCalories: sameBurned ? (existingLog?.bmrDeductedCalories ?? null) : null,
       trainingType: logForm.trainingType,
+      workoutTitle: sameBurned ? (existingLog?.workoutTitle ?? null) : null,
+      workoutSource: sameBurned ? (existingLog?.workoutSource ?? null) : 'manual',
       sleepHours: logForm.sleepHours ? Number(logForm.sleepHours) : null,
       waterIntake: logForm.waterIntake ? Number(logForm.waterIntake) : null,
       stressLevel: logForm.stressLevel ? Number(logForm.stressLevel) : null,

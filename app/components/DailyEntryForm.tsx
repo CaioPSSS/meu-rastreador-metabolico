@@ -3,6 +3,7 @@
 import { FormEvent, useState } from 'react';
 import { ChevronDown, CheckCircle2, Circle, Flame } from 'lucide-react';
 import { LogFormState, Log } from '@/app/hooks/useMetabolicData';
+import { getExerciseCalorieSummary } from '@/lib/metabolicAlgo';
 import { MealTotals } from './meals/MealTracker';
 import {
   LOGGING_MODE_META,
@@ -99,6 +100,7 @@ export default function DailyEntryForm({
   const [showMental, setShowMental] = useState(false);
 
   const selectedDayLog = logs.find((l) => l.date === logForm.date);
+  const selectedDayExercise = getExerciseCalorieSummary(selectedDayLog);
   const selectedDayMode = normalizeLoggingMode(selectedDayLog?.loggingMode);
   const isDayEstimated = Boolean(selectedDayLog && isEstimatedLoggingMode(selectedDayMode));
 
@@ -296,6 +298,29 @@ export default function DailyEntryForm({
             {heavyOffDietDays7d >= 2 && (
               <div className="mt-2 text-xs px-3 py-1.5 rounded-lg border bg-amber-500/10 border-amber-500/25 text-amber-200">
                 ℹ️ {heavyOffDietDays7d} dias fora do plano registrados nos últimos 7 dias (indicador informativo — registro liberado).
+              </div>
+            )}
+
+            {selectedDayExercise.grossCalories > 0 && (
+              <div className="mt-2 rounded-xl border border-orange-500/25 bg-orange-950/20 px-3 py-2 text-xs text-slate-200 space-y-0.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span>
+                    Gasto do Treino (Bruto):{' '}
+                    <strong className="text-orange-300">{selectedDayExercise.grossCalories} kcal</strong>
+                  </span>
+                  <span>
+                    Crédito Líquido na Dieta:{' '}
+                    <strong className="text-emerald-300">+{selectedDayExercise.dietCredit} kcal</strong>
+                  </span>
+                </div>
+                {(selectedDayLog?.workoutTitle || selectedDayExercise.isNetCalibrated) && (
+                  <p className="text-[11px] text-slate-400">
+                    {selectedDayLog?.workoutTitle ? `${selectedDayLog.workoutTitle} · ` : ''}
+                    {selectedDayExercise.isNetCalibrated
+                      ? `Sync v2 (${selectedDayExercise.bmrDeducted ?? 0} kcal basais descontadas)`
+                      : 'Estimativa conservadora de 65%'}
+                  </p>
+                )}
               </div>
             )}
           </div>

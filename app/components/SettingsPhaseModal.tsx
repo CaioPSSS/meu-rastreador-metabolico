@@ -11,9 +11,14 @@ import {
   Loader2,
   Sparkles,
   AlertCircle,
+  Users,
+  UserPlus,
+  KeyRound,
+  Mail,
+  Shield,
 } from 'lucide-react';
 import ModalPortal from './ModalPortal';
-import { Settings } from '@/app/hooks/useMetabolicData';
+import { CurrentUser, Settings } from '@/app/hooks/useMetabolicData';
 
 interface TargetHistoryEntry {
   id: string;
@@ -27,10 +32,20 @@ interface TargetHistoryEntry {
   createdAt: string;
 }
 
+interface ManagedUser {
+  id: string;
+  name: string;
+  email: string;
+  role: 'owner' | 'member';
+  isActive: boolean;
+  createdAt: string;
+}
+
 interface SettingsPhaseModalProps {
   isOpen: boolean;
   onClose: () => void;
   settings: Settings;
+  currentUser: CurrentUser;
   onUpdated: () => Promise<void> | void;
 }
 
@@ -55,9 +70,10 @@ export default function SettingsPhaseModal({
   isOpen,
   onClose,
   settings,
+  currentUser,
   onUpdated,
 }: SettingsPhaseModalProps) {
-  const [tab, setTab] = useState<'phase' | 'recalc' | 'history'>('phase');
+  const [tab, setTab] = useState<'phase' | 'recalc' | 'history' | 'users'>('phase');
 
   const [age, setAge] = useState(String(settings.age));
   const [height, setHeight] = useState(String(settings.height));
@@ -84,6 +100,21 @@ export default function SettingsPhaseModal({
   const [history, setHistory] = useState<TargetHistoryEntry[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
 
+  // Conta pessoal / troca de senha
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [savingPassword, setSavingPassword] = useState(false);
+
+  // Gestão de Usuários (somente Owner)
+  const [usersList, setUsersList] = useState<ManagedUser[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [resetUserId, setResetUserId] = useState<string | null>(null);
+  const [resetPasswordValue, setResetPasswordValue] = useState('');
+
   useEffect(() => {
     if (!isOpen) return;
     let active = true;
@@ -108,6 +139,22 @@ export default function SettingsPhaseModal({
       active = false;
     };
   }, [isOpen]);
+
+  const loadUsers = async () => {
+    if (currentUser.role !== 'owner') return;
+    setLoadingUsers(true);
+    try {
+      const res = await fetch('/api/users', { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        setUsersList(Array.isArray(data?.users) ? data.users : []);
+      }
+    } catch (err) {
+      console.error('Erro ao carregar usuários:', err);
+    } finally {
+      setLoadingUsers(false);
+    }
+  };
 
   const handleGoalChange = (nextGoal: string) => {
     setGoal(nextGoal);
@@ -196,6 +243,110 @@ export default function SettingsPhaseModal({
     }
   };
 
+  const handleChangeOwnPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentPassword || !newPassword) return;
+    setSavingPassword(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/users/${currentUser.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Falha ao alterar senha.');
+      setCurrentPassword('');
+      setNewPassword('');
+      setFeedback({ type: 'ok', text: 'Sua senha pessoal foi atualizada com sucesso.' });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao alterar senha.',
+      });
+    } finally {
+      setSavingPassword(false);
+    }
+  };
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreatingUser(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/users', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: newUserName,
+          email: newUserEmail,
+          password: newUserPassword,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Falha ao criar usuário.');
+      setNewUserName('');
+      setNewUserEmail('');
+      setNewUserPassword('');
+      setFeedback({
+        type: 'ok',
+        text: `Usuário ${data.user.email} criado! Já pode entrar e receber treinos do Personal Trainer automaticamente.`,
+      });
+      await loadUsers();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao cadastrar usuário.',
+      });
+    } finally {
+      setCreatingUser(false);
+    }
+  };
+
+  const handleToggleActive = async (user: ManagedUser) => {
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/users/${user.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isActive: !user.isActive }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Falha ao alterar status.');
+      await loadUsers();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao atualizar status do usuário.',
+      });
+    }
+  };
+
+  const handleAdminResetPassword = async (userId: string) => {
+    if (resetPasswordValue.trim().length < 6) {
+      setFeedback({ type: 'err', text: 'A nova senha deve ter pelo menos 6 caracteres.' });
+      return;
+    }
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/users/${userId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ newPassword: resetPasswordValue }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Falha ao redefinir senha.');
+      setResetUserId(null);
+      setResetPasswordValue('');
+      setFeedback({ type: 'ok', text: `Senha redefinida para ${data.user.email}.` });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Erro ao redefinir senha.',
+      });
+    }
+  };
+
   if (!isOpen) return null;
 
   return (
@@ -215,8 +366,15 @@ export default function SettingsPhaseModal({
               </span>
               <h2 className="mt-0.5 text-lg font-bold text-white flex items-center gap-2">
                 <Sliders className="h-5 w-5 text-indigo-400" />
-                Perfil, Fase Metabólica & Dados
+                Perfil, Fase Metabólica & Conta
               </h2>
+              <p className="text-[11px] text-slate-400 mt-1 flex items-center gap-1.5 flex-wrap">
+                <Mail className="h-3 w-3 text-emerald-400" />
+                <span>{currentUser.email}</span>
+                <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 uppercase text-[10px]">
+                  {currentUser.role === 'owner' ? 'Owner' : 'Membro'}
+                </span>
+              </p>
             </div>
             <button
               type="button"
@@ -256,6 +414,21 @@ export default function SettingsPhaseModal({
               }`}
             >
               <History className="h-3.5 w-3.5" /> Histórico & Exportar
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTab('users');
+                if (currentUser.role === 'owner') {
+                  void loadUsers();
+                }
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition flex items-center gap-1.5 ${
+                tab === 'users' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              {currentUser.role === 'owner' ? 'Gestão de Usuários' : 'Minha Conta'}
             </button>
           </div>
 
@@ -506,7 +679,6 @@ export default function SettingsPhaseModal({
           {/* ── Tab 3: Histórico de Metas & Exportação ───────────────────────── */}
           {tab === 'history' && (
             <div className="space-y-4">
-              {/* Exportação */}
               <div className="rounded-2xl border border-emerald-500/25 bg-emerald-950/15 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-300">
@@ -534,7 +706,6 @@ export default function SettingsPhaseModal({
                 </div>
               </div>
 
-              {/* TargetHistory */}
               <div className="space-y-2">
                 <h3 className="text-xs uppercase tracking-wider font-semibold text-slate-400">
                   Histórico de Alterações de Meta
@@ -586,6 +757,226 @@ export default function SettingsPhaseModal({
                   </div>
                 )}
               </div>
+            </div>
+          )}
+
+          {/* ── Tab 4: Minha Conta & Gestão de Usuários (Owner) ──────────────── */}
+          {tab === 'users' && (
+            <div className="space-y-5">
+              {/* Alterar senha própria */}
+              <form
+                onSubmit={handleChangeOwnPassword}
+                className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300 flex items-center gap-1.5">
+                    <KeyRound className="h-3.5 w-3.5 text-emerald-400" /> Alterar Minha Senha
+                  </h3>
+                  <span className="text-[11px] text-emerald-300 flex items-center gap-1">
+                    <Shield className="h-3 w-3" /> Conta pareada por e-mail
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="own-current-pw" className="block text-[11px] uppercase text-slate-400 mb-1">
+                      Senha Atual
+                    </label>
+                    <input
+                      id="own-current-pw"
+                      type="password"
+                      required
+                      className={INPUT_CLASS}
+                      value={currentPassword}
+                      onChange={(e) => setCurrentPassword(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="own-new-pw" className="block text-[11px] uppercase text-slate-400 mb-1">
+                      Nova Senha
+                    </label>
+                    <input
+                      id="own-new-pw"
+                      type="password"
+                      required
+                      minLength={6}
+                      placeholder="Mínimo 6 caracteres"
+                      className={INPUT_CLASS}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="flex justify-end">
+                  <button
+                    type="submit"
+                    disabled={savingPassword}
+                    className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition disabled:opacity-50"
+                  >
+                    {savingPassword ? 'Atualizando...' : 'Atualizar Minha Senha'}
+                  </button>
+                </div>
+              </form>
+
+              {currentUser.role === 'owner' && (
+                <>
+                  <div className="rounded-2xl border border-indigo-500/30 bg-indigo-950/20 p-3.5 text-xs text-indigo-200 leading-relaxed">
+                    <strong>Pareamento automático com Personal Trainer:</strong> Ao cadastrar o 2º usuário, utilize{' '}
+                    <strong>exatamente o mesmo endereço de e-mail</strong> que ele(a) usa no app Personal Trainer. Cada
+                    conta tem metas, refeições, pesos e treinos 100% isolados.
+                  </div>
+
+                  <form
+                    onSubmit={handleCreateUser}
+                    className="rounded-2xl border border-slate-800 bg-slate-950/60 p-4 space-y-3"
+                  >
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-300 flex items-center gap-1.5">
+                      <UserPlus className="h-3.5 w-3.5" /> Cadastrar Novo Usuário
+                    </h3>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label htmlFor="new-user-name" className="block text-[11px] uppercase text-slate-400 mb-1">
+                          Nome
+                        </label>
+                        <input
+                          id="new-user-name"
+                          type="text"
+                          required
+                          placeholder="Nome completo"
+                          className={INPUT_CLASS}
+                          value={newUserName}
+                          onChange={(e) => setNewUserName(e.target.value)}
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="new-user-email" className="block text-[11px] uppercase text-slate-400 mb-1">
+                          E-mail (igual ao Personal Trainer)
+                        </label>
+                        <input
+                          id="new-user-email"
+                          type="email"
+                          required
+                          placeholder="usuario2@exemplo.com"
+                          className={INPUT_CLASS}
+                          value={newUserEmail}
+                          onChange={(e) => setNewUserEmail(e.target.value)}
+                        />
+                      </div>
+                      <div>
+                        <label htmlFor="new-user-pw" className="block text-[11px] uppercase text-slate-400 mb-1">
+                          Senha Inicial
+                        </label>
+                        <input
+                          id="new-user-pw"
+                          type="password"
+                          required
+                          minLength={6}
+                          placeholder="Mínimo 6 caracteres"
+                          className={INPUT_CLASS}
+                          value={newUserPassword}
+                          onChange={(e) => setNewUserPassword(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={creatingUser}
+                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        {creatingUser ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <UserPlus className="h-3.5 w-3.5" />}
+                        {creatingUser ? 'Cadastrando...' : 'Criar Usuário'}
+                      </button>
+                    </div>
+                  </form>
+
+                  <div className="space-y-2">
+                    <h3 className="text-xs uppercase tracking-wider font-semibold text-slate-400">
+                      Usuários Cadastrados ({usersList.length})
+                    </h3>
+                    {loadingUsers ? (
+                      <p className="text-xs text-slate-400 py-3 text-center">Carregando usuários...</p>
+                    ) : (
+                      <div className="space-y-2">
+                        {usersList.map((u) => (
+                          <div
+                            key={u.id}
+                            className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 flex flex-col gap-2"
+                          >
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <div>
+                                <div className="text-xs font-bold text-white flex items-center gap-2">
+                                  <span>{u.name}</span>
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-[10px] uppercase ${
+                                      u.role === 'owner'
+                                        ? 'bg-indigo-500/20 text-indigo-300'
+                                        : 'bg-slate-800 text-slate-300'
+                                    }`}
+                                  >
+                                    {u.role}
+                                  </span>
+                                  {!u.isActive && (
+                                    <span className="px-2 py-0.5 rounded-full text-[10px] bg-rose-500/20 text-rose-300">
+                                      Inativo
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-400">{u.email}</div>
+                              </div>
+
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setResetUserId(resetUserId === u.id ? null : u.id);
+                                    setResetPasswordValue('');
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-medium transition"
+                                >
+                                  Redefinir Senha
+                                </button>
+                                {u.role !== 'owner' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleToggleActive(u)}
+                                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition ${
+                                      u.isActive
+                                        ? 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300'
+                                        : 'bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300'
+                                    }`}
+                                  >
+                                    {u.isActive ? 'Desativar' : 'Reativar'}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {resetUserId === u.id && (
+                              <div className="flex items-center gap-2 pt-1">
+                                <input
+                                  type="password"
+                                  minLength={6}
+                                  placeholder="Nova senha (mín. 6 caracteres)"
+                                  className={INPUT_CLASS}
+                                  value={resetPasswordValue}
+                                  onChange={(e) => setResetPasswordValue(e.target.value)}
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => void handleAdminResetPassword(u.id)}
+                                  className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold shrink-0"
+                                >
+                                  Salvar
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
           )}
         </div>

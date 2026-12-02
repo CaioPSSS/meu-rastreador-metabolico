@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { runRecalibration } from '@/lib/recalibrationService';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 import { checkRateLimit } from '@/lib/rateLimit';
 
 export const maxDuration = 60;
@@ -12,8 +12,9 @@ export const maxDuration = 60;
  * Autenticado estritamente via sessão web (mt_session) ou Bearer APP_PASSWORD.
  */
 export async function POST(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const rateLimited = checkRateLimit(request, {
     scope: 'ai:recalibrate',
@@ -28,7 +29,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Serviço de IA não configurado no servidor.' }, { status: 500 });
     }
 
-    const { result, signals } = await runRecalibration(apiKey);
+    const { result, signals } = await runRecalibration(apiKey, userId);
 
     return NextResponse.json({
       success: true,

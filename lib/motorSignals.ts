@@ -1,9 +1,9 @@
 import { DailyLog, UserSettings } from '@prisma/client';
 import {
   ENERGY_PER_KG_TISSUE,
-  EXERCISE_EATBACK_FACTOR,
   calculateEWMATrend,
   deduplicateAndSortLogs,
+  getExerciseCalorieSummary,
   recalculateAdaptiveTarget,
 } from './metabolicAlgo';
 import { getLocalISODate, getWindowStartISODate } from './dateUtils';
@@ -237,28 +237,19 @@ export function computeMotorSignals(
       ? Math.round(Math.sqrt(sumSigmaSq) / recentCalLogs.length)
       : null;
 
-  // Dados de exercício e eat-back médio (65%) — inclui qualquer dia com gasto > 0 (AUD-P2-10)
+  // Dados de exercício (gasto bruto 1:1) e crédito líquido na dieta (netCaloriesBurned no Sync v2 ou 65% fallback)
   const trainingLogs = last14.filter(
-    (l) =>
-      typeof l.caloriesBurned === 'number' &&
-      Number.isFinite(l.caloriesBurned) &&
-      l.caloriesBurned > 0,
+    (l) => getExerciseCalorieSummary(l).grossCalories > 0,
   );
   const trainingDaysCount = trainingLogs.length;
-  const exerciseBurnValues = trainingLogs.map((l) => l.caloriesBurned as number);
+  const exerciseBurnValues = trainingLogs.map((l) => getExerciseCalorieSummary(l).grossCalories);
   const avgExerciseBurn = safeAvg(exerciseBurnValues);
 
   const avgExerciseEatback = safeAvg(
-    recentCalLogs.map((l) => {
-      const burned =
-        typeof l.caloriesBurned === 'number' && Number.isFinite(l.caloriesBurned) && l.caloriesBurned > 0
-          ? l.caloriesBurned
-          : 0;
-      return Math.round(burned * EXERCISE_EATBACK_FACTOR);
-    }),
+    recentCalLogs.map((l) => getExerciseCalorieSummary(l).dietCredit),
   );
 
-  // TDEE Total empírico e TDEE Base empírico (compatível com meta base + 65% eat-back)
+  // TDEE Total empírico e TDEE Base empírico (compatível com meta base + crédito líquido de treino)
   const tdeeTotalEmpirical =
     avgCaloriesIn !== null && Number.isFinite(avgCaloriesIn - trendKgPerDay * ENERGY_PER_KG_TISSUE)
       ? Math.round(avgCaloriesIn - trendKgPerDay * ENERGY_PER_KG_TISSUE)
@@ -272,15 +263,11 @@ export function computeMotorSignals(
   // Proposta determinística do motor unificado para supervisão pela IA Árbitro
   const recommendedBaseTarget = recalculateAdaptiveTarget(sorted, [settings], now);
 
-  // Compliance calórico: % de dias dentro de ±150 kcal da meta diária ajustada com eat-back (65%)
+  // Compliance calórico: % de dias dentro de ±150 kcal da meta diária ajustada pelo crédito líquido de treino
   const baseTarget = settings.currentCalorieTarget;
   const compliantDays = recentCalLogs.filter((l) => {
     if (isOffDietTier(l.adherenceTier)) return false;
-    const burned =
-      typeof l.caloriesBurned === 'number' && Number.isFinite(l.caloriesBurned) && l.caloriesBurned > 0
-        ? l.caloriesBurned
-        : 0;
-    const dayBonus = Math.round(burned * EXERCISE_EATBACK_FACTOR);
+    const dayBonus = getExerciseCalorieSummary(l).dietCredit;
     const effectiveDayTarget = baseTarget + dayBonus;
     return Math.abs((l.caloriesConsumed as number) - effectiveDayTarget) <= 150;
   }).length;

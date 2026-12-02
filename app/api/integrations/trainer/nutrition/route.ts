@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { verifyTrainerToken } from '@/lib/auth';
+import { resolveTrainerTargetUser } from '@/lib/serverAuth';
 import { isValidCalendarISODate } from '@/lib/dateUtils';
 import { isEstimatedLoggingMode, normalizeLoggingMode } from '@/lib/retrospectiveConfig';
 
@@ -15,21 +16,34 @@ export async function GET(request: NextRequest) {
     }
 
     const { searchParams } = new URL(request.url);
+    const userResolution = await resolveTrainerTargetUser(
+      request,
+      searchParams.get('userEmail'),
+    );
+    if (!userResolution.ok) {
+      return NextResponse.json(userResolution.body, { status: userResolution.status });
+    }
+
+    const userId = userResolution.user.id;
     const date = searchParams.get('date');
     const startDate = searchParams.get('startDate');
     const endDate = searchParams.get('endDate');
 
-    const settings = await prisma.userSettings.findFirst({ where: { id: 'singleton' } });
+    const settings = await prisma.userSettings.findUnique({ where: { userId } });
 
     // Consulta de uma data específica
     if (date) {
       if (!isValidCalendarISODate(date)) {
         return NextResponse.json({ error: 'Parâmetro date inválido (YYYY-MM-DD).' }, { status: 400 });
       }
-      const log = await prisma.dailyLog.findUnique({ where: { date } });
+      const log = await prisma.dailyLog.findUnique({
+        where: { userId_date: { userId, date } },
+      });
       const loggingMode = log ? normalizeLoggingMode(log.loggingMode) : 'untracked';
+
       return NextResponse.json({
         success: true,
+        schemaVersion: 2,
         nutrition: {
           date,
           caloriesConsumed: log?.caloriesConsumed ?? null,
@@ -43,6 +57,9 @@ export async function GET(request: NextRequest) {
           stressLevel: log?.stressLevel ?? null,
           trainingType: log?.trainingType ?? null,
           caloriesBurned: log?.caloriesBurned ?? null,
+          grossCaloriesBurned: log?.grossCaloriesBurned ?? log?.caloriesBurned ?? null,
+          netCaloriesBurned: log?.netCaloriesBurned ?? null,
+          bmrDeductedCalories: log?.bmrDeductedCalories ?? null,
           loggingMode,
           adherenceTier: log?.adherenceTier ?? null,
           proteinTier: log?.proteinTier ?? null,
@@ -78,6 +95,7 @@ export async function GET(request: NextRequest) {
 
       const logs = await prisma.dailyLog.findMany({
         where: {
+          userId,
           date: { gte: startDate, lte: endDate },
         },
         orderBy: { date: 'asc' },
@@ -86,6 +104,7 @@ export async function GET(request: NextRequest) {
 
       return NextResponse.json({
         success: true,
+        schemaVersion: 2,
         items: logs.map((l) => {
           const loggingMode = normalizeLoggingMode(l.loggingMode);
           return {
@@ -101,6 +120,9 @@ export async function GET(request: NextRequest) {
             stressLevel: l.stressLevel,
             trainingType: l.trainingType,
             caloriesBurned: l.caloriesBurned,
+            grossCaloriesBurned: l.grossCaloriesBurned ?? l.caloriesBurned,
+            netCaloriesBurned: l.netCaloriesBurned,
+            bmrDeductedCalories: l.bmrDeductedCalories,
             loggingMode,
             adherenceTier: l.adherenceTier ?? null,
             proteinTier: l.proteinTier ?? null,

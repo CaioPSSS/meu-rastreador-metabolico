@@ -8,7 +8,7 @@ import {
 } from 'recharts';
 import { Flame, TrendingDown, TrendingUp, Droplets, Heart, Calendar } from 'lucide-react';
 import { Log, Settings } from '@/app/hooks/useMetabolicData';
-import { EXERCISE_EATBACK_FACTOR, normalizeWeeklyRateForGoal } from '@/lib/metabolicAlgo';
+import { getExerciseCalorieSummary, normalizeWeeklyRateForGoal } from '@/lib/metabolicAlgo';
 import {
   average, calcEWMASlopeForChart, calculateEMAForChart, clampScore,
   formatDateShort, ENERGY_PER_KG_MIXED, SLEEP_TARGET_H, WATER_TARGET_ML
@@ -164,7 +164,7 @@ const MetabolicCharts = memo(function MetabolicCharts({ logs, settings }: Metabo
         const mode = normalizeLoggingMode(log.loggingMode);
         const isEstimated = isEstimatedLoggingMode(mode);
         const adherenceMeta = getAdherenceTierMeta(log.adherenceTier);
-        const exerciseBurn = Math.round(log.caloriesBurned ?? 0);
+        const exerciseBurn = getExerciseCalorieSummary(log).grossCalories;
         const estimatedDayTdee = impliedBaseTdee + exerciseBurn;
         const deficit =
           log.caloriesConsumed !== null ? Math.round(estimatedDayTdee - log.caloriesConsumed) : 0;
@@ -209,7 +209,7 @@ const MetabolicCharts = memo(function MetabolicCharts({ logs, settings }: Metabo
       const dailyErrors = logsWithCalories7d.map((l) => {
         const dayTarget = Math.max(
           1,
-          settings.currentCalorieTarget + Math.round((l.caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR),
+          settings.currentCalorieTarget + getExerciseCalorieSummary(l).dietCredit,
         );
         return Math.abs(l.caloriesConsumed - dayTarget) / dayTarget;
       });

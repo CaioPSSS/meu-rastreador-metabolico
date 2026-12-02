@@ -1,15 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { fetchOpenFoodFactsByBarcode } from '@/lib/foodCatalog/openFoodFacts';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 
 export async function GET(
   request: NextRequest,
   { params }: { params: Promise<{ barcode: string }> },
 ) {
   // Defesa em profundidade (fecha bypass AUD-P0-07 mesmo em chamadas diretas)
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const { barcode } = await params;
   // Rejeita sufixos não numéricos (ex.: ".png") em vez de sanitizar silenciosamente
@@ -21,9 +22,9 @@ export async function GET(
   const cleanBarcode = trimmed;
 
   try {
-    // 1. Verificar se já existe no banco local
-    const localFood = await prisma.foodItem.findFirst({
-      where: { barcode: cleanBarcode },
+    // 1. Verificar se já existe no catálogo do usuário
+    const localFood = await prisma.foodItem.findUnique({
+      where: { userId_barcode: { userId, barcode: cleanBarcode } },
     });
 
     if (localFood) {
@@ -37,6 +38,7 @@ export async function GET(
       try {
         const savedFood = await prisma.foodItem.create({
           data: {
+            userId,
             name: offFood.name,
             brand: offFood.brand || 'Industrializado',
             barcode: cleanBarcode,

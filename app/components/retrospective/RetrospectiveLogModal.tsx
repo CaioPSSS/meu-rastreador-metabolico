@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import ModalPortal from '@/app/components/ModalPortal';
 import { Log } from '@/app/hooks/useMetabolicData';
-import { EXERCISE_EATBACK_FACTOR } from '@/lib/metabolicAlgo';
+import { getExerciseCalorieSummary } from '@/lib/metabolicAlgo';
 import { formatDateBR } from '@/lib/chartUtils';
 import {
   ADHERENCE_TIERS,
@@ -167,19 +167,24 @@ export default function RetrospectiveLogModal({
     };
   }, [isOpen, date, existingLog?.loggingMode]);
 
+  const dayExerciseSummary = useMemo(
+    () => getExerciseCalorieSummary(existingLog),
+    [existingLog],
+  );
+
   const activeScaleEstimate = useMemo(
     () =>
       computeScaleEstimate({
         baseCalorieTarget: calorieTarget,
-        caloriesBurned: existingLog?.caloriesBurned ?? null,
-        eatbackFactor: EXERCISE_EATBACK_FACTOR,
+        caloriesBurned: dayExerciseSummary.dietCredit,
+        eatbackFactor: 1,
         adherenceTier,
         proteinTier,
         baselineProteinG,
         userWeightKg: existingLog?.weight ?? userWeightKg ?? null,
         scaleConfig: localScaleConfig,
       }),
-    [calorieTarget, existingLog, adherenceTier, proteinTier, baselineProteinG, userWeightKg, localScaleConfig],
+    [calorieTarget, dayExerciseSummary, existingLog, adherenceTier, proteinTier, baselineProteinG, userWeightKg, localScaleConfig],
   );
 
   // Estimativa efetiva que será salva (considerando se houve revisão IA ou se é escala pura)
@@ -367,7 +372,7 @@ export default function RetrospectiveLogModal({
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
                 Meta efetiva do dia: <strong className="text-emerald-400">{activeScaleEstimate.effectiveTarget} kcal</strong>
-                {existingLog?.caloriesBurned ? ` (inclui +${Math.round(existingLog.caloriesBurned * EXERCISE_EATBACK_FACTOR)} kcal de treino)` : ''}
+                {dayExerciseSummary.dietCredit > 0 ? ` (inclui +${dayExerciseSummary.dietCredit} kcal líquidos de treino)` : ''}
               </p>
             </div>
 
@@ -514,8 +519,8 @@ export default function RetrospectiveLogModal({
               {ADHERENCE_TIERS.map((tier) => {
                 const preview = computeScaleEstimate({
                   baseCalorieTarget: calorieTarget,
-                  caloriesBurned: existingLog?.caloriesBurned ?? null,
-                  eatbackFactor: EXERCISE_EATBACK_FACTOR,
+                  caloriesBurned: dayExerciseSummary.dietCredit,
+                  eatbackFactor: 1,
                   adherenceTier: tier.value,
                   proteinTier,
                   baselineProteinG,

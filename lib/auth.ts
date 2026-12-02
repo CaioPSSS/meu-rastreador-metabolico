@@ -3,10 +3,19 @@ import { NextResponse, type NextRequest } from 'next/server';
 
 export const SESSION_COOKIE_NAME = 'mt_session';
 export const SESSION_DURATION_SECONDS = 60 * 60 * 24 * 30; // 30 dias
+export const PENDING_SETUP_HASH = 'PENDING_INITIAL_SETUP';
 
 const DEV_FALLBACK_PASSWORD = '1234';
 const DEV_FALLBACK_TRAINER_SECRET = 'dev_sync_secret_metabolic';
 const DEV_FALLBACK_SIGNING_SECRET = 'metabolic-tracker-default-dev-secret-key';
+
+export interface SessionPayload {
+  userId: string;
+  email: string;
+  role: 'owner' | 'member';
+  iat: number;
+  exp: number;
+}
 
 function isProduction(): boolean {
   return process.env.NODE_ENV === 'production';
@@ -17,11 +26,57 @@ function getTrimmedEnv(key: string): string {
   return val && val.trim().length > 0 ? val.trim() : '';
 }
 
+export function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+export function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizeEmail(email));
+}
+
 /**
- * Obtém a senha/PIN configurada exclusivamente para acesso web do usuário.
- * Isolada de CRON_SECRET e ECOSYSTEM_SYNC_SECRET (sem bleed cross-domain).
- * Em desenvolvimento local sem APP_PASSWORD, utiliza '1234'.
- * Em produção sem APP_PASSWORD, retorna string vazia (fail-closed).
+ * Gera hash seguro com crypto.scrypt + salt aleatório de 16 bytes.
+ * Formato: scrypt$<saltHex>$<hashHex>
+ */
+export function hashUserPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derivedKey = crypto.scryptSync(password, salt, 64);
+  return `scrypt$${salt}$${derivedKey.toString('hex')}`;
+}
+
+/**
+ * Verifica senha contra hash scrypt armazenado usando crypto.timingSafeEqual.
+ */
+export function verifyUserPassword(password: string, storedHash: string): boolean {
+  if (!password || !storedHash || storedHash === PENDING_SETUP_HASH) {
+    return false;
+  }
+
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') {
+    return false;
+  }
+
+  const [, salt, keyHex] = parts;
+  if (!salt || !keyHex || keyHex.length % 2 !== 0) {
+    return false;
+  }
+
+  try {
+    const keyBuffer = Buffer.from(keyHex, 'hex');
+    const derivedKey = crypto.scryptSync(password, salt, keyBuffer.length);
+    if (keyBuffer.length !== derivedKey.length) {
+      return false;
+    }
+    return crypto.timingSafeEqual(keyBuffer, derivedKey);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Obtém a senha configurada para o servidor (APP_PASSWORD), usada para autorizar
+ * a migração inicial do Owner ou chamadas administrativas legadas.
  */
 export function getConfiguredPassword(): string {
   const appPassword = getTrimmedEnv('APP_PASSWORD');
@@ -34,13 +89,6 @@ export function getConfiguredPassword(): string {
   return '';
 }
 
-/**
- * Obtém o segredo de assinatura HMAC-SHA256 das sessões.
- * Aceita SESSION_SECRET ou AUTH_SECRET (alias documentado).
- * Em produção, NUNCA utiliza chave hardcoded de desenvolvimento: se não houver
- * SESSION_SECRET/AUTH_SECRET explícito, deriva com separação de domínio a partir
- * de APP_PASSWORD; se nada estiver configurado, retorna vazio (fail-closed).
- */
 function getSigningSecret(): string {
   const explicit = getTrimmedEnv('SESSION_SECRET') || getTrimmedEnv('AUTH_SECRET');
   if (explicit) return explicit;
@@ -60,29 +108,19 @@ function getSigningSecret(): string {
   return '';
 }
 
-/**
- * Comparação em tempo constante imune a ataques de timing e vazamento de tamanho:
- * compara o hash SHA-256 de ambas as strings (sempre 32 bytes).
- */
 export function safeCompare(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
   const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
   return crypto.timingSafeEqual(hashA, hashB);
 }
 
-/**
- * Extrai estritamente o token de um cabeçalho "Authorization: Bearer <token>".
- */
-function extractStrictBearerToken(request: NextRequest): string {
+export function extractStrictBearerToken(request: NextRequest): string {
   const authHeader = request.headers.get('authorization');
   if (!authHeader) return '';
   const match = /^Bearer\s+(\S+)$/i.exec(authHeader.trim());
   return match ? match[1] : '';
 }
 
-/**
- * Verifica se a senha informada pelo usuário corresponde à APP_PASSWORD configurada.
- */
 export function verifyPassword(input: string): boolean {
   const trimmed = input.trim();
   if (!trimmed) return false;
@@ -93,26 +131,33 @@ export function verifyPassword(input: string): boolean {
   return safeCompare(trimmed, expected);
 }
 
-/**
- * Indica se o ambiente possui autenticação web configurada (e segredo de assinatura disponível).
- */
 export function isAuthConfigured(): boolean {
-  return Boolean(getConfiguredPassword() && getSigningSecret());
+  return Boolean(getSigningSecret());
 }
 
 /**
- * Cria um token de sessão stateless assinado com HMAC-SHA256.
- * Lança erro em produção se não houver segredo de assinatura configurado.
+ * Cria um token de sessão stateless assinado com HMAC-SHA256 vinculado ao userId.
  */
-export function createSessionToken(): string {
+export function createSessionToken(user: {
+  id: string;
+  email: string;
+  role: 'owner' | 'member';
+}): string {
   const secret = getSigningSecret();
   if (!secret) {
-    throw new Error('Autenticação não configurada no servidor (defina APP_PASSWORD e SESSION_SECRET).');
+    throw new Error('Autenticação não configurada no servidor (defina APP_PASSWORD ou SESSION_SECRET).');
   }
 
   const now = Math.floor(Date.now() / 1000);
   const exp = now + SESSION_DURATION_SECONDS;
-  const payload = Buffer.from(JSON.stringify({ role: 'owner', iat: now, exp })).toString('base64url');
+  const payloadObj: SessionPayload = {
+    userId: user.id,
+    email: normalizeEmail(user.email),
+    role: user.role,
+    iat: now,
+    exp,
+  };
+  const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
   const signature = crypto
     .createHmac('sha256', secret)
     .update(payload)
@@ -121,18 +166,18 @@ export function createSessionToken(): string {
 }
 
 /**
- * Valida o token de sessão stateless (exige exatamente 2 segmentos, assinatura válida,
- * role === 'owner' e expiração dentro do TTL permitido).
+ * Valida o token de sessão stateless exigindo obrigatoriamente userId válido
+ * (invalida automaticamente cookies legados sem userId).
  */
-export function verifySessionToken(token: string | undefined | null): boolean {
-  if (!token) return false;
+export function parseSessionToken(token: string | undefined | null): SessionPayload | null {
+  if (!token) return null;
   const secret = getSigningSecret();
-  if (!secret) return false;
+  if (!secret) return null;
 
   const parts = token.split('.');
-  if (parts.length !== 2) return false;
+  if (parts.length !== 2) return null;
   const [payload, signature] = parts;
-  if (!payload || !signature) return false;
+  if (!payload || !signature) return null;
 
   const expectedSignature = crypto
     .createHmac('sha256', secret)
@@ -140,33 +185,52 @@ export function verifySessionToken(token: string | undefined | null): boolean {
     .digest('base64url');
 
   if (!safeCompare(signature, expectedSignature)) {
-    return false;
+    return null;
   }
 
   try {
     const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      userId?: unknown;
+      email?: unknown;
       role?: unknown;
+      iat?: unknown;
       exp?: unknown;
     };
-    if (decoded.role !== 'owner') return false;
-    if (typeof decoded.exp !== 'number' || !Number.isFinite(decoded.exp)) return false;
+
+    if (typeof decoded.userId !== 'string' || decoded.userId.trim().length === 0) {
+      return null;
+    }
+    if (typeof decoded.email !== 'string' || decoded.email.trim().length === 0) {
+      return null;
+    }
+    if (decoded.role !== 'owner' && decoded.role !== 'member') {
+      return null;
+    }
+    if (typeof decoded.exp !== 'number' || !Number.isFinite(decoded.exp)) {
+      return null;
+    }
 
     const now = Math.floor(Date.now() / 1000);
-    // Rejeita tokens expirados ou forjados com TTL acima do limite da aplicação
     if (decoded.exp <= now || decoded.exp > now + SESSION_DURATION_SECONDS + 300) {
-      return false;
+      return null;
     }
-    return true;
+
+    return {
+      userId: decoded.userId,
+      email: decoded.email,
+      role: decoded.role,
+      iat: typeof decoded.iat === 'number' ? decoded.iat : now,
+      exp: decoded.exp,
+    };
   } catch {
-    return false;
+    return null;
   }
 }
 
-/**
- * Verifica se uma requisição possui sessão válida via Cookie mt_session ou
- * Authorization: Bearer <APP_PASSWORD>.
- * FAIL-CLOSED em produção se as credenciais não estiverem configuradas.
- */
+export function verifySessionToken(token: string | undefined | null): boolean {
+  return parseSessionToken(token) !== null;
+}
+
 export function isRequestAuthenticated(request: NextRequest): boolean {
   if (!isAuthConfigured()) {
     return false;
@@ -185,10 +249,6 @@ export function isRequestAuthenticated(request: NextRequest): boolean {
   return false;
 }
 
-/**
- * Defesa em profundidade para Route Handlers de API protegidos por sessão.
- * Retorna NextResponse 401 se não autenticado, ou null se autorizado.
- */
 export function requireApiAuth(request: NextRequest): NextResponse | null {
   if (!isRequestAuthenticated(request)) {
     return NextResponse.json(
@@ -199,9 +259,6 @@ export function requireApiAuth(request: NextRequest): NextResponse | null {
   return null;
 }
 
-/**
- * Valida estritamente o token Bearer para o Cron semanal (apenas CRON_SECRET).
- */
 export function verifyCronToken(request: NextRequest): boolean {
   const expected = getTrimmedEnv('CRON_SECRET');
   if (!expected) return false;
@@ -213,18 +270,21 @@ export function verifyCronToken(request: NextRequest): boolean {
 }
 
 /**
- * Valida estritamente o token Bearer para rotas de integração do Personal Trainer
- * (isolado exclusivamente em ECOSYSTEM_SYNC_SECRET; fallback dev somente fora de produção).
+ * Valida o token Bearer para rotas de integração do ecossistema (Personal Trainer).
+ * Prioriza ECOSYSTEM_SYNC_SECRET com fallback para APP_PASSWORD / CRON_SECRET conforme Contrato Sync v2.
  */
 export function verifyTrainerToken(request: NextRequest): boolean {
   const provided = extractStrictBearerToken(request);
   if (!provided) return false;
 
-  const expected =
-    getTrimmedEnv('ECOSYSTEM_SYNC_SECRET') ||
-    (!isProduction() ? DEV_FALLBACK_TRAINER_SECRET : '');
+  const allowedSecrets = [
+    getTrimmedEnv('ECOSYSTEM_SYNC_SECRET'),
+    getTrimmedEnv('APP_PASSWORD'),
+    getTrimmedEnv('CRON_SECRET'),
+    ...(!isProduction() ? [DEV_FALLBACK_TRAINER_SECRET] : []),
+  ].filter(Boolean);
 
-  if (!expected) return false;
+  if (allowedSecrets.length === 0) return false;
 
-  return safeCompare(provided, expected);
+  return allowedSecrets.some((secret) => safeCompare(provided, secret));
 }

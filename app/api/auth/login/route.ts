@@ -1,27 +1,17 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { prisma } from '@/lib/prisma';
 import {
   createSessionToken,
   isAuthConfigured,
+  normalizeEmail,
+  PENDING_SETUP_HASH,
   SESSION_COOKIE_NAME,
   SESSION_DURATION_SECONDS,
-  verifyPassword,
+  verifyUserPassword,
 } from '@/lib/auth';
+import { needsInitialOwnerSetup } from '@/lib/serverAuth';
 import { loginBodySchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
-
-// Rate limiting em memória por IP (máx. 10 falhas a cada 15 min) com limpeza de expirados
-const failedAttempts = new Map<string, { count: number; resetAt: number }>();
-const MAX_ATTEMPTS = 10;
-const WINDOW_MS = 15 * 60 * 1000;
-const MAX_TRACKED_IPS = 500;
-
-function pruneExpired(now: number) {
-  if (failedAttempts.size <= MAX_TRACKED_IPS) return;
-  for (const [key, entry] of failedAttempts.entries()) {
-    if (entry.resetAt <= now) {
-      failedAttempts.delete(key);
-    }
-  }
-}
+import { checkRateLimit } from '@/lib/rateLimit';
 
 export async function POST(request: NextRequest) {
   try {
@@ -32,23 +22,21 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const ip =
-      request.headers.get('x-real-ip')?.trim() ||
-      request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
-      'unknown';
+    const rateLimited = checkRateLimit(request, {
+      scope: 'auth:login',
+      maxRequests: 15,
+      windowMs: 15 * 60 * 1000,
+    });
+    if (rateLimited) return rateLimited;
 
-    const now = Date.now();
-    pruneExpired(now);
-
-    const record = failedAttempts.get(ip);
-    if (record && record.resetAt > now && record.count >= MAX_ATTEMPTS) {
-      const retryAfterSec = Math.max(1, Math.ceil((record.resetAt - now) / 1000));
+    const needsSetup = await needsInitialOwnerSetup();
+    if (needsSetup) {
       return NextResponse.json(
-        { error: 'Muitas tentativas incorretas. Aguarde alguns minutos e tente novamente.' },
         {
-          status: 429,
-          headers: { 'Retry-After': String(retryAfterSec) },
+          error: 'NEEDS_OWNER_SETUP',
+          message: 'Configure sua conta principal (Owner) com e-mail e senha pessoal para acessar.',
         },
+        { status: 409 },
       );
     }
 
@@ -60,19 +48,50 @@ export async function POST(request: NextRequest) {
       return zodErrorResponse(parsed.error);
     }
 
-    if (!verifyPassword(parsed.data.password)) {
-      const currentCount = record && record.resetAt > now ? record.count + 1 : 1;
-      failedAttempts.set(ip, { count: currentCount, resetAt: now + WINDOW_MS });
+    const email = normalizeEmail(parsed.data.email);
+    const password = parsed.data.password;
+
+    const user = await prisma.appUser.findUnique({
+      where: { email },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        isActive: true,
+        passwordHash: true,
+      },
+    });
+
+    if (!user || user.passwordHash === PENDING_SETUP_HASH || !verifyUserPassword(password, user.passwordHash)) {
       return NextResponse.json(
-        { error: 'Credencial de acesso inválida.' },
+        { error: 'E-mail ou senha inválidos.' },
         { status: 401 },
       );
     }
 
-    failedAttempts.delete(ip);
+    if (!user.isActive) {
+      return NextResponse.json(
+        { error: 'Esta conta está desativada. Contate o administrador.' },
+        { status: 403 },
+      );
+    }
 
-    const token = createSessionToken();
-    const response = NextResponse.json({ success: true });
+    const token = createSessionToken({
+      id: user.id,
+      email: user.email,
+      role: user.role,
+    });
+
+    const response = NextResponse.json({
+      success: true,
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+      },
+    });
 
     response.cookies.set({
       name: SESSION_COOKIE_NAME,

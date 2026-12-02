@@ -9,7 +9,7 @@ import {
 } from '@/lib/metabolicAlgo';
 import { getLocalISODate } from '@/lib/dateUtils';
 import { normalizeAdherenceScaleConfig } from '@/lib/retrospectiveConfig';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 import {
   getPrismaErrorCode,
   parseJsonBody,
@@ -19,20 +19,22 @@ import {
 } from '@/lib/validation';
 
 export async function GET(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const { searchParams } = new URL(request.url);
   const includeHistory = searchParams.get('includeHistory') === '1';
 
   try {
-    const settings = await prisma.userSettings.findUnique({ where: { id: 'singleton' } });
+    const settings = await prisma.userSettings.findUnique({ where: { userId } });
     if (!settings) {
       return NextResponse.json(null);
     }
 
     if (includeHistory) {
       const targetHistory = await prisma.targetHistory.findMany({
+        where: { userId },
         orderBy: { createdAt: 'desc' },
         take: 30,
       });
@@ -47,8 +49,9 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const json = await parseJsonBody(request);
   if (!json.ok) return json.response;
@@ -72,13 +75,13 @@ export async function POST(request: NextRequest) {
   });
 
   try {
-    const existing = await prisma.userSettings.findUnique({ where: { id: 'singleton' } });
+    const existing = await prisma.userSettings.findUnique({ where: { userId } });
     const todayStr = getLocalISODate();
     const prevTarget = existing?.currentCalorieTarget ?? null;
 
     const [settings] = await prisma.$transaction([
       prisma.userSettings.upsert({
-        where: { id: 'singleton' },
+        where: { userId },
         update: {
           age,
           height,
@@ -92,7 +95,7 @@ export async function POST(request: NextRequest) {
           recalcReason: 'initial',
         },
         create: {
-          id: 'singleton',
+          userId,
           age,
           height,
           gender,
@@ -105,12 +108,13 @@ export async function POST(request: NextRequest) {
         },
       }),
       prisma.dailyLog.upsert({
-        where: { date: todayStr },
+        where: { userId_date: { userId, date: todayStr } },
         update: { weight },
-        create: { date: todayStr, weight, trainingType: 'Descanso' },
+        create: { userId, date: todayStr, weight, trainingType: 'Descanso' },
       }),
       prisma.targetHistory.create({
         data: {
+          userId,
           previousTarget: prevTarget,
           newTarget: initialTarget,
           delta: prevTarget !== null ? initialTarget - prevTarget : 0,
@@ -135,8 +139,9 @@ export async function POST(request: NextRequest) {
  * ritmo semanal ou meta calórica manual (AUD-P1-24), registrando TargetHistory.
  */
 export async function PATCH(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const json = await parseJsonBody(request);
   if (!json.ok) return json.response;
@@ -147,7 +152,7 @@ export async function PATCH(request: NextRequest) {
   }
 
   try {
-    const existing = await prisma.userSettings.findUnique({ where: { id: 'singleton' } });
+    const existing = await prisma.userSettings.findUnique({ where: { userId } });
     if (!existing) {
       return NextResponse.json({ error: 'Configurações do usuário não encontradas.' }, { status: 404 });
     }
@@ -178,7 +183,7 @@ export async function PATCH(request: NextRequest) {
     }
 
     const latestWeightLog = await prisma.dailyLog.findFirst({
-      where: { weight: { not: null } },
+      where: { userId, weight: { not: null } },
       orderBy: { date: 'desc' },
       select: { weight: true },
     });
@@ -223,13 +228,14 @@ export async function PATCH(request: NextRequest) {
 
     const updated = await prisma.$transaction(async (tx) => {
       const saved = await tx.userSettings.update({
-        where: { id: 'singleton' },
+        where: { userId },
         data: updateData,
       });
 
       if (targetChanged || phaseChanged) {
         await tx.targetHistory.create({
           data: {
+            userId,
             previousTarget: existing.currentCalorieTarget,
             newTarget: saved.currentCalorieTarget,
             delta: saved.currentCalorieTarget - existing.currentCalorieTarget,

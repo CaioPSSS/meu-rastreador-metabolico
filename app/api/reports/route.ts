@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 
 export const dynamic = 'force-dynamic';
 
@@ -9,8 +9,9 @@ export const dynamic = 'force-dynamic';
  * Retorna o arquivo histórico de relatórios semanais da IA (mais recentes primeiro) + contagem de não lidos.
  */
 export async function GET(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const { searchParams } = new URL(request.url);
   const rawLimit = parseInt(searchParams.get('limit') || '30', 10);
@@ -19,6 +20,7 @@ export async function GET(request: NextRequest) {
   try {
     const [reports, unreadCount] = await Promise.all([
       prisma.aiReport.findMany({
+        where: { userId },
         orderBy: { createdAt: 'desc' },
         take: limit,
         select: {
@@ -31,7 +33,7 @@ export async function GET(request: NextRequest) {
           recalibration: true,
         },
       }),
-      prisma.aiReport.count({ where: { isRead: false } }),
+      prisma.aiReport.count({ where: { userId, isRead: false } }),
     ]);
 
     return NextResponse.json({

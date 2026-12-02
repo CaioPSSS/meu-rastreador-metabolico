@@ -7,6 +7,7 @@
   },
   "scripts": {
     "dev": "next dev",
+    "prebuild": "node scripts/prepush-safe-migration.mjs",
     "build": "prisma db push && next build",
     "build:app": "next build",
     "start": "next start",
@@ -15,6 +16,7 @@
     "test:watch": "vitest",
     "db:push": "prisma db push",
     "db:migrate": "prisma migrate deploy",
+    "db:repair-workouts": "node scripts/repair-workout-calories.mjs",
     "postinstall": "prisma generate"
   },
   "dependencies": {

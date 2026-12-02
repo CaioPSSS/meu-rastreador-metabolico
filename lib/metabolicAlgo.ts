@@ -35,6 +35,94 @@ export const ENERGY_PER_KG_TISSUE = 7700;
 export const EWMA_TAU_DAYS = 4.48; // 1 - exp(-1 / 4.48) ≈ 0.200 para pesagem diária
 export const MAX_CYCLE_SHIFT_KCAL = 200;
 
+export interface ExerciseCalorieInput {
+  caloriesBurned?: number | null;
+  grossCaloriesBurned?: number | null;
+  netCaloriesBurned?: number | null;
+  bmrDeductedCalories?: number | null;
+}
+
+export interface ExerciseCalorieSummary {
+  grossCalories: number;
+  netCalories: number | null;
+  bmrDeducted: number | null;
+  dietCredit: number;
+  isNetCalibrated: boolean;
+}
+
+/**
+ * Resume o gasto de exercício do dia sem inflação (1.30x) e sem dupla contagem de basal:
+ * - Sync v2 (netCaloriesBurned presente): usa 100% do `netCaloriesBurned` como crédito líquido na dieta.
+ * - Legado/manual (apenas caloriesBurned): aplica fallback conservador de 0.65x.
+ */
+export function getExerciseCalorieSummary(
+  log?: ExerciseCalorieInput | null,
+): ExerciseCalorieSummary {
+  if (!log) {
+    return {
+      grossCalories: 0,
+      netCalories: null,
+      bmrDeducted: null,
+      dietCredit: 0,
+      isNetCalibrated: false,
+    };
+  }
+
+  const rawGross =
+    typeof log.grossCaloriesBurned === 'number' && Number.isFinite(log.grossCaloriesBurned)
+      ? log.grossCaloriesBurned
+      : typeof log.caloriesBurned === 'number' && Number.isFinite(log.caloriesBurned)
+        ? log.caloriesBurned
+        : 0;
+  const grossCalories = rawGross > 0 ? Math.round(rawGross) : 0;
+
+  const hasNet =
+    typeof log.netCaloriesBurned === 'number' &&
+    Number.isFinite(log.netCaloriesBurned) &&
+    log.netCaloriesBurned >= 0;
+
+  if (grossCalories <= 0) {
+    return {
+      grossCalories: 0,
+      netCalories: hasNet ? 0 : null,
+      bmrDeducted:
+        typeof log.bmrDeductedCalories === 'number' && Number.isFinite(log.bmrDeductedCalories)
+          ? Math.max(0, Math.round(log.bmrDeductedCalories))
+          : hasNet
+            ? 0
+            : null,
+      dietCredit: 0,
+      isNetCalibrated: hasNet,
+    };
+  }
+
+  if (hasNet) {
+    const netCalories = Math.round(log.netCaloriesBurned as number);
+    const bmrDeducted =
+      typeof log.bmrDeductedCalories === 'number' &&
+      Number.isFinite(log.bmrDeductedCalories) &&
+      log.bmrDeductedCalories >= 0
+        ? Math.round(log.bmrDeductedCalories)
+        : Math.max(0, grossCalories - netCalories);
+
+    return {
+      grossCalories,
+      netCalories,
+      bmrDeducted,
+      dietCredit: netCalories,
+      isNetCalibrated: true,
+    };
+  }
+
+  return {
+    grossCalories,
+    netCalories: null,
+    bmrDeducted: null,
+    dietCredit: Math.round(grossCalories * EXERCISE_EATBACK_FACTOR),
+    isNetCalibrated: false,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // 1. BMR, Corredor Seguro de Caloria Prescrita & Alvo Inicial
 //    (Filosofia: ZERO travas artificiais na ingestão diária; clamping
@@ -328,16 +416,10 @@ export function recalculateAdaptiveTarget(
   // Média uniforme 1/N na ingestão (elimina viés MNAR!)
   const avgCaloriesIn = average(validCalorieLogs.map((l) => l.caloriesConsumed as number));
 
-  // TDEE Total empírico e TDEE Base empírico (subtraindo o eat-back médio — zero dupla contagem!)
+  // TDEE Total empírico e TDEE Base empírico (subtraindo o crédito líquido de treino — zero dupla contagem!)
   const totalEmpiricalTDEE = avgCaloriesIn - trendKgPerDay * ENERGY_PER_KG_TISSUE;
   const avgExerciseEatback = average(
-    validCalorieLogs.map((l) => {
-      const burned =
-        typeof l.caloriesBurned === 'number' && Number.isFinite(l.caloriesBurned) && l.caloriesBurned > 0
-          ? l.caloriesBurned
-          : 0;
-      return Math.round(burned * EXERCISE_EATBACK_FACTOR);
-    }),
+    validCalorieLogs.map((l) => getExerciseCalorieSummary(l).dietCredit),
   );
   const baseEmpiricalTDEE = totalEmpiricalTDEE - avgExerciseEatback;
 
@@ -453,11 +535,11 @@ export function generateInsights(logs: DailyLog[], settings: UserSettings[]): st
 
   const insights: string[] = [];
 
-  // Considerar o bônus médio de exercício da semana (65% eat-back) nos dias com calorias
+  // Considerar o crédito líquido médio de exercício da semana nos dias com calorias
   if (weekCalLogs.length >= 4) {
     const avgCalories = average(weekCalLogs.map((l) => l.caloriesConsumed as number));
     const avgExerciseBonus = average(
-      weekCalLogs.map((l) => Math.round(Math.max(0, l.caloriesBurned || 0) * EXERCISE_EATBACK_FACTOR)),
+      weekCalLogs.map((l) => getExerciseCalorieSummary(l).dietCredit),
     );
     const effectiveTarget = currentTarget + avgExerciseBonus;
 

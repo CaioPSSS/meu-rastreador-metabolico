@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
 import { syncDailyLogFromMeals } from '@/lib/mealSync';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 import { isValidCalendarISODate } from '@/lib/dateUtils';
 import { mealPostSchema, parseJsonBody, zodErrorResponse } from '@/lib/validation';
 
@@ -44,8 +44,9 @@ function parseVirtualMealId(mealId: string): { date: string; order: number; name
  * que serão materializados sob demanda apenas no primeiro POST.
  */
 export async function GET(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const { searchParams } = new URL(request.url);
   const date = searchParams.get('date');
@@ -59,7 +60,7 @@ export async function GET(request: NextRequest) {
 
   try {
     const persistedMeals = await prisma.meal.findMany({
-      where: { date },
+      where: { userId, date },
       include: {
         items: {
           orderBy: { createdAt: 'asc' },
@@ -117,11 +118,12 @@ export async function GET(request: NextRequest) {
  */
 async function resolvePersistedMeal(
   mealId: string,
+  userId: string,
 ): Promise<{ id: string; date: string } | null> {
   const virtual = parseVirtualMealId(mealId);
   if (virtual) {
     const existingForDate = await prisma.meal.findMany({
-      where: { date: virtual.date },
+      where: { userId, date: virtual.date },
       orderBy: { order: 'asc' },
     });
 
@@ -138,7 +140,7 @@ async function resolvePersistedMeal(
       for (let i = 0; i < DEFAULT_MEAL_NAMES.length; i++) {
         const slotName = DEFAULT_MEAL_NAMES[i];
         const created = await prisma.meal.create({
-          data: { date: virtual.date, name: slotName, order: i },
+          data: { userId, date: virtual.date, name: slotName, order: i },
         });
         if (slotName.toLowerCase() === virtual.name.toLowerCase()) {
           targetId = created.id;
@@ -151,6 +153,7 @@ async function resolvePersistedMeal(
 
     const created = await prisma.meal.create({
       data: {
+        userId,
         date: virtual.date,
         name: virtual.name,
         order: virtual.order,
@@ -159,16 +162,17 @@ async function resolvePersistedMeal(
     return { id: created.id, date: created.date };
   }
 
-  const persisted = await prisma.meal.findUnique({
-    where: { id: mealId },
+  const persisted = await prisma.meal.findFirst({
+    where: { id: mealId, userId },
     select: { id: true, date: true },
   });
   return persisted;
 }
 
 export async function POST(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const json = await parseJsonBody(request);
   if (!json.ok) return json.response;
@@ -183,14 +187,14 @@ export async function POST(request: NextRequest) {
   try {
     // Ação 1: Criar nova refeição personalizada
     if (data.action === 'create_meal') {
-      const existingCount = await prisma.meal.count({ where: { date: data.date } });
+      const existingCount = await prisma.meal.count({ where: { userId, date: data.date } });
 
       // Se o dia ainda estava totalmente virtual, materializa as 4 padrão antes de adicionar a nova
       let nextOrder = existingCount;
       if (existingCount === 0) {
         for (let i = 0; i < DEFAULT_MEAL_NAMES.length; i++) {
           await prisma.meal.create({
-            data: { date: data.date, name: DEFAULT_MEAL_NAMES[i], order: i },
+            data: { userId, date: data.date, name: DEFAULT_MEAL_NAMES[i], order: i },
           });
         }
         nextOrder = DEFAULT_MEAL_NAMES.length;
@@ -198,6 +202,7 @@ export async function POST(request: NextRequest) {
 
       const meal = await prisma.meal.create({
         data: {
+          userId,
           date: data.date,
           name: data.name,
           order: nextOrder,
@@ -210,13 +215,14 @@ export async function POST(request: NextRequest) {
 
     // Ação 2: Adicionar item à refeição (Alimento ou Quick Add)
     if (data.action === 'add_item') {
-      const resolvedMeal = await resolvePersistedMeal(data.mealId);
+      const resolvedMeal = await resolvePersistedMeal(data.mealId, userId);
       if (!resolvedMeal) {
         return NextResponse.json({ error: 'Refeição não encontrada.' }, { status: 404 });
       }
 
       const item = await prisma.mealItem.create({
         data: {
+          userId,
           mealId: resolvedMeal.id,
           name: data.name,
           amount: data.amount,
@@ -233,19 +239,20 @@ export async function POST(request: NextRequest) {
       });
 
       // Sincroniza sempre usando a data autoritativa do registro Meal no banco
-      await syncDailyLogFromMeals(resolvedMeal.date);
+      await syncDailyLogFromMeals(userId, resolvedMeal.date);
 
       return NextResponse.json({ item }, { status: 201 });
     }
 
     // Ação 3: Adicionar múltiplos itens em lote (ex.: Visão Computacional IA)
     if (data.action === 'add_items_batch') {
-      const resolvedMeal = await resolvePersistedMeal(data.mealId);
+      const resolvedMeal = await resolvePersistedMeal(data.mealId, userId);
       if (!resolvedMeal) {
         return NextResponse.json({ error: 'Refeição não encontrada.' }, { status: 404 });
       }
 
       const dataToInsert = data.items.map((it) => ({
+        userId,
         mealId: resolvedMeal.id,
         name: it.name,
         amount: it.amount,
@@ -264,7 +271,7 @@ export async function POST(request: NextRequest) {
         data: dataToInsert,
       });
 
-      await syncDailyLogFromMeals(resolvedMeal.date);
+      await syncDailyLogFromMeals(userId, resolvedMeal.date);
 
       return NextResponse.json({ success: true, count: dataToInsert.length }, { status: 201 });
     }

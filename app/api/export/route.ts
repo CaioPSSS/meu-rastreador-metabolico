@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/prisma';
-import { requireApiAuth } from '@/lib/auth';
+import { requireAuthenticatedUser } from '@/lib/serverAuth';
 import { getLocalISODate } from '@/lib/dateUtils';
 
 export const dynamic = 'force-dynamic';
@@ -25,8 +25,9 @@ function escapeCsvCell(value: unknown): string {
  * Exportação portátil de dados metabólicos (AUD-P1-24 / LGPD portabilidade).
  */
 export async function GET(request: NextRequest) {
-  const authError = requireApiAuth(request);
-  if (authError) return authError;
+  const auth = await requireAuthenticatedUser(request);
+  if (!auth.ok) return auth.response;
+  const userId = auth.user.id;
 
   const { searchParams } = new URL(request.url);
   const format = searchParams.get('format') === 'csv' ? 'csv' : 'json';
@@ -34,11 +35,11 @@ export async function GET(request: NextRequest) {
 
   try {
     const [settings, logs, targetHistory, workoutSessions, reports] = await Promise.all([
-      prisma.userSettings.findUnique({ where: { id: 'singleton' } }),
-      prisma.dailyLog.findMany({ orderBy: { date: 'desc' } }),
-      prisma.targetHistory.findMany({ orderBy: { createdAt: 'desc' } }),
-      prisma.workoutSession.findMany({ orderBy: { date: 'desc' } }),
-      prisma.aiReport.findMany({ orderBy: { createdAt: 'desc' }, take: 52 }),
+      prisma.userSettings.findUnique({ where: { userId } }),
+      prisma.dailyLog.findMany({ where: { userId }, orderBy: { date: 'desc' } }),
+      prisma.targetHistory.findMany({ where: { userId }, orderBy: { createdAt: 'desc' } }),
+      prisma.workoutSession.findMany({ where: { userId }, orderBy: { date: 'desc' } }),
+      prisma.aiReport.findMany({ where: { userId }, orderBy: { createdAt: 'desc' }, take: 52 }),
     ]);
 
     if (format === 'csv') {
@@ -50,6 +51,8 @@ export async function GET(request: NextRequest) {
         'carbs_g',
         'fat_g',
         'calories_burned',
+        'gross_calories_burned',
+        'net_calories_burned',
         'training_type',
         'sleep_hours',
         'water_ml',
@@ -71,6 +74,8 @@ export async function GET(request: NextRequest) {
           l.carbsConsumed,
           l.fatConsumed,
           l.caloriesBurned,
+          l.grossCaloriesBurned ?? l.caloriesBurned,
+          l.netCaloriesBurned,
           l.trainingType,
           l.sleepHours,
           l.waterIntake,

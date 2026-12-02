@@ -354,6 +354,8 @@ export default function MealTracker({
         calorieTarget={calorieTarget}
         userWeight={userWeight}
         caloriesBurned={caloriesBurned}
+        grossCaloriesBurned={dayLog?.grossCaloriesBurned ?? caloriesBurned}
+        netCaloriesBurned={dayLog?.netCaloriesBurned ?? null}
       />
 
       {/* ── Lista de Cards de Refeições ────────────────────────────────────── */}

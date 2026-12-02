@@ -14,10 +14,10 @@ import ReportsArchiveModal from './ReportsArchiveModal';
 import CatchUpBanner from './retrospective/CatchUpBanner';
 import RetrospectiveLogModal from './retrospective/RetrospectiveLogModal';
 import BatchRetrospectiveModal from './retrospective/BatchRetrospectiveModal';
-import { useMetabolicData, Log, Settings, LogFormState, SetupFormState } from '@/app/hooks/useMetabolicData';
+import { useMetabolicData, CurrentUser, Log, Settings, LogFormState, SetupFormState } from '@/app/hooks/useMetabolicData';
 import { getDaysAgoLocalISODate, getLocalISODate, getYesterdayLocalISODate } from '@/lib/dateUtils';
 import { average, calcStreak, clamp, CALORIE_COMPLIANCE_MARGIN } from '@/lib/chartUtils';
-import { EXERCISE_EATBACK_FACTOR } from '@/lib/metabolicAlgo';
+import { getExerciseCalorieSummary } from '@/lib/metabolicAlgo';
 import {
   LOGGING_MODE_META,
   isEstimatedLoggingMode,
@@ -40,6 +40,7 @@ const MetabolicCharts = dynamic(() => import('./MetabolicCharts'), {
 });
 
 interface DashboardClientProps {
+  currentUser: CurrentUser;
   initialSettings: Settings | null;
   initialLogs: Log[];
   initialInsights: string[];
@@ -122,13 +123,13 @@ function LoadingScreen() {
 function CalorieProgressBar({
   consumed,
   target,
-  caloriesBurned,
+  log,
   date,
   loggingMode,
 }: {
   consumed: number | null;
   target: number;
-  caloriesBurned?: number | null;
+  log?: Log | null;
   date: string;
   loggingMode?: string | null;
 }) {
@@ -137,7 +138,8 @@ function CalorieProgressBar({
   const mode = normalizeLoggingMode(loggingMode);
   const isEstimated = isEstimatedLoggingMode(mode);
 
-  const exerciseBonus = Math.round((caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR);
+  const exercise = getExerciseCalorieSummary(log);
+  const exerciseBonus = exercise.dietCredit;
   const adjustedTarget = target + exerciseBonus;
 
   const pct = clamp(Math.round((consumed / adjustedTarget) * 100), 0, 120);
@@ -177,7 +179,7 @@ function CalorieProgressBar({
           {isEstimated ? '~' : ''}{consumed.toLocaleString('pt-BR')} / {adjustedTarget.toLocaleString('pt-BR')} kcal
           {exerciseBonus > 0 && (
             <span className="text-orange-400 font-normal ml-1.5 text-[11px]">
-              (+{exerciseBonus} exercício)
+              (+{exerciseBonus} líquido de treino{exercise.grossCalories > exerciseBonus ? ` · ${exercise.grossCalories} bruto` : ''})
             </span>
           )}
           <span className="ml-2 text-slate-500">({pct}%)</span>
@@ -224,15 +226,16 @@ function RecalcBadge({ daysToRecalc }: { daysToRecalc: number | null }) {
 // ── Macro do Dia Mais Recente ────────────────────────────────────────────────
 function TodayMacroBar({ log }: { log: Log }) {
   const isEstimated = isEstimatedLoggingMode(log.loggingMode);
+  const exercise = getExerciseCalorieSummary(log);
   const items = [
     log.caloriesConsumed !== null && { label: 'Kcal', value: `${isEstimated ? '~' : ''}${log.caloriesConsumed}`, color: isEstimated ? 'text-amber-300' : 'text-emerald-400' },
     log.proteinConsumed !== null && { label: 'Proteína', value: `${isEstimated ? '~' : ''}${log.proteinConsumed}g`, color: 'text-blue-400' },
     log.sleepHours !== null && { label: 'Sono', value: `${log.sleepHours}h`, color: 'text-violet-400' },
     log.waterIntake !== null && { label: 'Água', value: `${log.waterIntake}ml`, color: 'text-cyan-400' },
     log.weight !== null && { label: 'Peso', value: `${log.weight}kg`, color: 'text-sky-300' },
-    log.caloriesBurned !== null && log.caloriesBurned > 0 && {
+    exercise.grossCalories > 0 && {
       label: 'Treino',
-      value: `${log.caloriesBurned} kcal${log.trainingType && log.trainingType !== 'Descanso' ? ` (${log.trainingType})` : ''}`,
+      value: `${exercise.grossCalories} bruto / +${exercise.dietCredit} líquido${log.trainingType && log.trainingType !== 'Descanso' ? ` (${log.trainingType})` : ''}`,
       color: 'text-orange-400',
     },
   ].filter(Boolean) as { label: string; value: string; color: string }[];
@@ -265,7 +268,12 @@ function TodayMacroBar({ log }: { log: Log }) {
 }
 
 // ── Componente Principal ─────────────────────────────────────────────────────
-export default function DashboardClient({ initialSettings, initialLogs, initialInsights }: DashboardClientProps) {
+export default function DashboardClient({
+  currentUser,
+  initialSettings,
+  initialLogs,
+  initialInsights,
+}: DashboardClientProps) {
   const { settings, logs, insights, loading, error, refresh, addLog } = useMetabolicData(
     initialSettings,
     initialLogs,
@@ -376,14 +384,15 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
 
   const todayIso = getLocalISODate();
   const todayLog = logs.find((l) => l.date === todayIso);
-  const todayExerciseBonus = Math.round((todayLog?.caloriesBurned ?? 0) * EXERCISE_EATBACK_FACTOR);
+  const todayExerciseSummary = getExerciseCalorieSummary(todayLog);
+  const todayExerciseBonus = todayExerciseSummary.dietCredit;
 
   // ── Alertas clínicos ──────────────────────────────────────────────────────
   const alerts: string[] = [];
 
   if (settings && recentCalories.length >= 3) {
     const avgCal = average(recentCalories);
-    const recentExerciseBonuses = recentLogs.map((l) => Math.round((l.caloriesBurned || 0) * EXERCISE_EATBACK_FACTOR));
+    const recentExerciseBonuses = recentLogs.map((l) => getExerciseCalorieSummary(l).dietCredit);
     const avgExerciseBonus = recentExerciseBonuses.length > 0 ? average(recentExerciseBonuses) : 0;
     const effectiveTarget = settings.currentCalorieTarget + avgExerciseBonus;
 
@@ -542,8 +551,11 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
             <h1 className="text-3xl font-extrabold text-transparent bg-clip-text bg-gradient-to-r from-indigo-400 via-emerald-400 to-cyan-400">
               Metabolic Tracker
             </h1>
-            <p className="text-slate-400 text-xs mt-0.5 tracking-wide">
-              Motor híbrido adaptativo · Controle metabólico diário
+            <p className="text-slate-400 text-xs mt-0.5 tracking-wide flex items-center gap-2 flex-wrap">
+              <span>Motor híbrido adaptativo · Controle metabólico diário</span>
+              <span className="px-2 py-0.5 rounded-full bg-slate-800/80 border border-slate-700 text-slate-300 text-[11px]">
+                {currentUser.name} ({currentUser.email})
+              </span>
             </p>
           </div>
 
@@ -590,7 +602,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
               </span>
               {todayExerciseBonus > 0 && (
                 <span className="text-[11px] text-orange-400 block font-medium mt-0.5">
-                  Hoje: {(settings.currentCalorieTarget + todayExerciseBonus).toLocaleString('pt-BR')} kcal
+                  Hoje: {(settings.currentCalorieTarget + todayExerciseBonus).toLocaleString('pt-BR')} kcal (+{todayExerciseBonus} liq.)
                 </span>
               )}
             </div>
@@ -614,7 +626,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
             <CalorieProgressBar
               consumed={activeCalories}
               target={settings.currentCalorieTarget}
-              caloriesBurned={latestLogWithNutrition.caloriesBurned}
+              log={latestLogWithNutrition}
               date={activeCaloriesDate}
               loggingMode={latestLogWithNutrition.loggingMode}
             />
@@ -698,6 +710,7 @@ export default function DashboardClient({ initialSettings, initialLogs, initialI
           isOpen={true}
           onClose={() => setShowSettingsModal(false)}
           settings={settings}
+          currentUser={currentUser}
           onUpdated={refresh}
         />
       )}

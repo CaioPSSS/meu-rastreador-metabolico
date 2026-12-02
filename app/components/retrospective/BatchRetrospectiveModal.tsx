@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { X, Check, Sparkles, CalendarRange, ListChecks, Loader2 } from 'lucide-react';
 import ModalPortal from '@/app/components/ModalPortal';
 import { Log } from '@/app/hooks/useMetabolicData';
-import { EXERCISE_EATBACK_FACTOR } from '@/lib/metabolicAlgo';
+import { getExerciseCalorieSummary } from '@/lib/metabolicAlgo';
 import { formatDateBR } from '@/lib/chartUtils';
 import {
   ADHERENCE_TIERS,
@@ -195,8 +195,8 @@ export default function BatchRetrospectiveModal({
                 const preview = draft
                   ? computeScaleEstimate({
                       baseCalorieTarget: calorieTarget,
-                      caloriesBurned: dayLog?.caloriesBurned ?? null,
-                      eatbackFactor: EXERCISE_EATBACK_FACTOR,
+                      caloriesBurned: getExerciseCalorieSummary(dayLog).dietCredit,
+                      eatbackFactor: 1,
                       adherenceTier: draft.adherenceTier,
                       proteinTier: draft.proteinTier,
                       baselineProteinG,

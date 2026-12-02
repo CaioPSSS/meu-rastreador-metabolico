@@ -17,15 +17,16 @@ import { normalizeLoggingMode } from './retrospectiveConfig';
  * - Sincroniza `carbsConsumed` e `fatConsumed` no DailyLog (AUD-P1-24).
  */
 export async function syncDailyLogFromMeals(
+  userId: string,
   date: string,
 ): Promise<{ totalCalories: number; totalProtein: number; totalCarbs: number; totalFat: number }> {
   return prisma.$transaction(async (tx) => {
     const [meals, existingLog] = await Promise.all([
       tx.meal.findMany({
-        where: { date },
+        where: { userId, date },
         include: { items: true },
       }),
-      tx.dailyLog.findUnique({ where: { date } }),
+      tx.dailyLog.findUnique({ where: { userId_date: { userId, date } } }),
     ]);
 
     let trackedCalories = 0;
@@ -117,7 +118,7 @@ export async function syncDailyLogFromMeals(
     }
 
     await tx.dailyLog.upsert({
-      where: { date },
+      where: { userId_date: { userId, date } },
       update: {
         caloriesConsumed: finalCalories,
         proteinConsumed: finalProtein,
@@ -141,6 +142,7 @@ export async function syncDailyLogFromMeals(
           : {}),
       },
       create: {
+        userId,
         date,
         caloriesConsumed: finalCalories,
         proteinConsumed: finalProtein,
