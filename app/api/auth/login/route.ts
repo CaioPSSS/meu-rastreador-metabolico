@@ -34,6 +34,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           error: 'NEEDS_OWNER_SETUP',
+          needsInitialSetup: true,
           message: 'Configure sua conta principal (Owner) com e-mail e senha pessoal para acessar.',
         },
         { status: 409 },

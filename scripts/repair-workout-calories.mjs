@@ -21,10 +21,11 @@ async function main() {
   const prisma = new PrismaClient();
 
   try {
-    // 1. Limpa duplicatas empilhadas de WorkoutSession (mantendo apenas o último envio por userId + date)
+    // 1. Limpa duplicatas empilhadas legadas (pré-v2, grossCaloriesBurned: null) de WorkoutSession
     const sessions = await prisma.workoutSession.findMany({
       where: {
         source: 'trainer_webhook',
+        grossCaloriesBurned: null,
         date: { gte: startDate, lte: endDate },
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -37,14 +38,20 @@ async function main() {
       const key = `${s.userId}::${s.date}`;
       if (!seenKeys.has(key)) {
         seenKeys.add(key);
-        await prisma.dailyLog.updateMany({
-          where: { userId: s.userId, date: s.date },
-          data: {
-            caloriesBurned: s.grossCaloriesBurned ?? s.caloriesBurned,
-            grossCaloriesBurned: s.grossCaloriesBurned ?? s.caloriesBurned,
-            trainingType: s.trainingType,
-          },
-        });
+        await prisma.$transaction([
+          prisma.workoutSession.update({
+            where: { id: s.id },
+            data: { grossCaloriesBurned: s.caloriesBurned },
+          }),
+          prisma.dailyLog.updateMany({
+            where: { userId: s.userId, date: s.date },
+            data: {
+              caloriesBurned: s.caloriesBurned,
+              grossCaloriesBurned: s.caloriesBurned,
+              trainingType: s.trainingType,
+            },
+          }),
+        ]);
       } else {
         await prisma.workoutSession.delete({ where: { id: s.id } });
         sessionsDeleted++;

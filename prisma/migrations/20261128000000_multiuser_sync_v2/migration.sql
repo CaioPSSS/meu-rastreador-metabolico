@@ -151,13 +151,14 @@ BEGIN
     DROP INDEX IF EXISTS "WorkoutSession_date_idx";
     CREATE INDEX IF NOT EXISTS "WorkoutSession_userId_date_idx" ON "WorkoutSession"("userId", "date");
 
-    -- Remove sessões duplicadas antigas geradas pelo empilhamento em trainer_webhook, mantendo apenas o envio consolidado mais recente por (userId, date)
+    -- Remove sessões duplicadas antigas (pré-v2, onde grossCaloriesBurned IS NULL) geradas pelo empilhamento em trainer_webhook,
+    -- mantendo apenas o envio consolidado mais recente por (userId, date) sem afetar sessões multi-atividade Sync v2.
     WITH ranked AS (
       SELECT "id", "userId", "date", "caloriesBurned", "trainingType", "workoutTitle",
              ROW_NUMBER() OVER (PARTITION BY "userId", "date" ORDER BY "createdAt" DESC, "id" DESC) AS rn,
              COUNT(*) OVER (PARTITION BY "userId", "date") AS cnt
       FROM "WorkoutSession"
-      WHERE "source" = 'trainer_webhook'
+      WHERE "source" = 'trainer_webhook' AND "grossCaloriesBurned" IS NULL
     ),
     deleted AS (
       DELETE FROM "WorkoutSession"
@@ -172,6 +173,10 @@ BEGIN
           "workoutSource" = COALESCE(dl."workoutSource", 'Personal-Trainer')
       FROM ranked r
       WHERE r.rn = 1 AND r.cnt > 1 AND dl."userId" = r."userId" AND dl."date" = r."date";
+
+    UPDATE "WorkoutSession"
+      SET "grossCaloriesBurned" = "caloriesBurned"
+      WHERE "source" = 'trainer_webhook' AND "grossCaloriesBurned" IS NULL;
   END IF;
 
   -- 5. AiReport
