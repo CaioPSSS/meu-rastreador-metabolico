@@ -1,4 +1,5 @@
 -- Migração não-destrutiva: Multi-Usuário + Sync v2 + Reparo de Duplicatas de WorkoutSession
+-- Estruturada em comandos SQL individuais de nível superior para compatibilidade com Prisma $executeRawUnsafe (prepared statements).
 
 DO $$
 BEGIN
@@ -21,19 +22,52 @@ CREATE TABLE IF NOT EXISTS "AppUser" (
 
 CREATE UNIQUE INDEX IF NOT EXISTS "AppUser_email_key" ON "AppUser"("email");
 
+-- Pré-adição idempotente das colunas antes do bloco PL/pgSQL
+ALTER TABLE IF EXISTS "UserSettings" ADD COLUMN IF NOT EXISTS "userId" TEXT;
+ALTER TABLE IF EXISTS "UserSettings" ALTER COLUMN "id" DROP DEFAULT;
+
+ALTER TABLE IF EXISTS "TargetHistory" ADD COLUMN IF NOT EXISTS "userId" TEXT;
+
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "id" TEXT;
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "userId" TEXT;
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "grossCaloriesBurned" INTEGER;
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "netCaloriesBurned" INTEGER;
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "bmrDeductedCalories" INTEGER;
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "workoutTitle" TEXT;
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "workoutDurationMin" INTEGER;
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "workoutSessionRpe" DOUBLE PRECISION;
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "workoutSource" TEXT;
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "workoutSyncVersion" INTEGER;
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "workoutActivities" JSONB;
+ALTER TABLE IF EXISTS "DailyLog" ADD COLUMN IF NOT EXISTS "workoutSyncedAt" TIMESTAMP(3);
+
+ALTER TABLE IF EXISTS "WorkoutSession" ADD COLUMN IF NOT EXISTS "userId" TEXT;
+ALTER TABLE IF EXISTS "WorkoutSession" ADD COLUMN IF NOT EXISTS "externalActivityId" TEXT;
+ALTER TABLE IF EXISTS "WorkoutSession" ADD COLUMN IF NOT EXISTS "grossCaloriesBurned" INTEGER;
+ALTER TABLE IF EXISTS "WorkoutSession" ADD COLUMN IF NOT EXISTS "netCaloriesBurned" INTEGER;
+
+ALTER TABLE IF EXISTS "AiReport" ADD COLUMN IF NOT EXISTS "userId" TEXT;
+ALTER TABLE IF EXISTS "FoodItem" ADD COLUMN IF NOT EXISTS "userId" TEXT;
+ALTER TABLE IF EXISTS "Meal" ADD COLUMN IF NOT EXISTS "userId" TEXT;
+ALTER TABLE IF EXISTS "MealItem" ADD COLUMN IF NOT EXISTS "userId" TEXT;
+
 DO $$
 DECLARE
   owner_id TEXT;
   has_legacy_data BOOLEAN := FALSE;
+  daily_pk_is_id BOOLEAN := FALSE;
 BEGIN
   SELECT id INTO owner_id FROM "AppUser" WHERE role = 'owner' ORDER BY "createdAt" ASC LIMIT 1;
 
   IF owner_id IS NULL THEN
     IF (to_regclass('"UserSettings"') IS NOT NULL AND EXISTS (SELECT 1 FROM "UserSettings" LIMIT 1))
+       OR (to_regclass('"TargetHistory"') IS NOT NULL AND EXISTS (SELECT 1 FROM "TargetHistory" LIMIT 1))
        OR (to_regclass('"DailyLog"') IS NOT NULL AND EXISTS (SELECT 1 FROM "DailyLog" LIMIT 1))
+       OR (to_regclass('"WorkoutSession"') IS NOT NULL AND EXISTS (SELECT 1 FROM "WorkoutSession" LIMIT 1))
        OR (to_regclass('"AiReport"') IS NOT NULL AND EXISTS (SELECT 1 FROM "AiReport" LIMIT 1))
        OR (to_regclass('"FoodItem"') IS NOT NULL AND EXISTS (SELECT 1 FROM "FoodItem" LIMIT 1))
-       OR (to_regclass('"Meal"') IS NOT NULL AND EXISTS (SELECT 1 FROM "Meal" LIMIT 1)) THEN
+       OR (to_regclass('"Meal"') IS NOT NULL AND EXISTS (SELECT 1 FROM "Meal" LIMIT 1))
+       OR (to_regclass('"MealItem"') IS NOT NULL AND EXISTS (SELECT 1 FROM "MealItem" LIMIT 1)) THEN
       has_legacy_data := TRUE;
     END IF;
 
@@ -56,7 +90,6 @@ BEGIN
 
   -- 1. UserSettings
   IF to_regclass('"UserSettings"') IS NOT NULL THEN
-    ALTER TABLE "UserSettings" ADD COLUMN IF NOT EXISTS "userId" TEXT;
     IF owner_id IS NOT NULL THEN
       UPDATE "UserSettings" SET "userId" = owner_id WHERE "userId" IS NULL;
     END IF;
@@ -72,7 +105,6 @@ BEGIN
 
   -- 2. TargetHistory
   IF to_regclass('"TargetHistory"') IS NOT NULL THEN
-    ALTER TABLE "TargetHistory" ADD COLUMN IF NOT EXISTS "userId" TEXT;
     IF owner_id IS NOT NULL THEN
       UPDATE "TargetHistory" SET "userId" = owner_id WHERE "userId" IS NULL;
     END IF;
@@ -87,23 +119,33 @@ BEGIN
     CREATE INDEX IF NOT EXISTS "TargetHistory_userId_createdAt_idx" ON "TargetHistory"("userId", "createdAt" DESC);
   END IF;
 
-  -- 3. DailyLog
+  -- 3. DailyLog (migra PK de "date" para "id" + unique(userId, date))
   IF to_regclass('"DailyLog"') IS NOT NULL THEN
-    IF NOT EXISTS (
-      SELECT 1 FROM information_schema.columns WHERE table_name = 'DailyLog' AND column_name = 'id'
-    ) THEN
-      ALTER TABLE "DailyLog" ADD COLUMN "id" TEXT;
-      UPDATE "DailyLog"
-        SET "id" = 'dl_' || md5(random()::text || clock_timestamp()::text || "date")
-        WHERE "id" IS NULL;
+    UPDATE "DailyLog"
+      SET "id" = 'dl_' || md5(random()::text || clock_timestamp()::text || "date")
+      WHERE "id" IS NULL;
+
+    IF NOT EXISTS (SELECT 1 FROM "DailyLog" WHERE "id" IS NULL) THEN
       ALTER TABLE "DailyLog" ALTER COLUMN "id" SET NOT NULL;
-      IF EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'DailyLog_pkey') THEN
-        ALTER TABLE "DailyLog" DROP CONSTRAINT "DailyLog_pkey";
-      END IF;
+    END IF;
+
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_index i
+      JOIN pg_class c ON c.oid = i.indrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = ANY(i.indkey)
+      WHERE n.nspname = 'public'
+        AND c.relname = 'DailyLog'
+        AND i.indisprimary
+        AND a.attname = 'id'
+    ) INTO daily_pk_is_id;
+
+    IF NOT daily_pk_is_id THEN
+      ALTER TABLE "DailyLog" DROP CONSTRAINT IF EXISTS "DailyLog_pkey";
       ALTER TABLE "DailyLog" ADD CONSTRAINT "DailyLog_pkey" PRIMARY KEY ("id");
     END IF;
 
-    ALTER TABLE "DailyLog" ADD COLUMN IF NOT EXISTS "userId" TEXT;
     IF owner_id IS NOT NULL THEN
       UPDATE "DailyLog" SET "userId" = owner_id WHERE "userId" IS NULL;
     END IF;
@@ -115,29 +157,13 @@ BEGIN
         FOREIGN KEY ("userId") REFERENCES "AppUser"("id") ON DELETE CASCADE ON UPDATE CASCADE;
     END IF;
 
-    ALTER TABLE "DailyLog" ADD COLUMN IF NOT EXISTS "grossCaloriesBurned" INTEGER;
-    ALTER TABLE "DailyLog" ADD COLUMN IF NOT EXISTS "netCaloriesBurned" INTEGER;
-    ALTER TABLE "DailyLog" ADD COLUMN IF NOT EXISTS "bmrDeductedCalories" INTEGER;
-    ALTER TABLE "DailyLog" ADD COLUMN IF NOT EXISTS "workoutTitle" TEXT;
-    ALTER TABLE "DailyLog" ADD COLUMN IF NOT EXISTS "workoutDurationMin" INTEGER;
-    ALTER TABLE "DailyLog" ADD COLUMN IF NOT EXISTS "workoutSessionRpe" DOUBLE PRECISION;
-    ALTER TABLE "DailyLog" ADD COLUMN IF NOT EXISTS "workoutSource" TEXT;
-    ALTER TABLE "DailyLog" ADD COLUMN IF NOT EXISTS "workoutSyncVersion" INTEGER;
-    ALTER TABLE "DailyLog" ADD COLUMN IF NOT EXISTS "workoutActivities" JSONB;
-    ALTER TABLE "DailyLog" ADD COLUMN IF NOT EXISTS "workoutSyncedAt" TIMESTAMP(3);
-
     DROP INDEX IF EXISTS "DailyLog_date_idx";
     CREATE UNIQUE INDEX IF NOT EXISTS "DailyLog_userId_date_key" ON "DailyLog"("userId", "date");
     CREATE INDEX IF NOT EXISTS "DailyLog_userId_date_idx" ON "DailyLog"("userId", "date" DESC);
   END IF;
 
-  -- 4. WorkoutSession + Reparo Automático do Bug de Empilhamento (ex: 403 + 588 + 588 -> 588)
+  -- 4. WorkoutSession + Reparo de duplicatas legadas (pré-v2, grossCaloriesBurned IS NULL)
   IF to_regclass('"WorkoutSession"') IS NOT NULL THEN
-    ALTER TABLE "WorkoutSession" ADD COLUMN IF NOT EXISTS "userId" TEXT;
-    ALTER TABLE "WorkoutSession" ADD COLUMN IF NOT EXISTS "externalActivityId" TEXT;
-    ALTER TABLE "WorkoutSession" ADD COLUMN IF NOT EXISTS "grossCaloriesBurned" INTEGER;
-    ALTER TABLE "WorkoutSession" ADD COLUMN IF NOT EXISTS "netCaloriesBurned" INTEGER;
-
     IF owner_id IS NOT NULL THEN
       UPDATE "WorkoutSession" SET "userId" = owner_id WHERE "userId" IS NULL;
     END IF;
@@ -151,8 +177,6 @@ BEGIN
     DROP INDEX IF EXISTS "WorkoutSession_date_idx";
     CREATE INDEX IF NOT EXISTS "WorkoutSession_userId_date_idx" ON "WorkoutSession"("userId", "date");
 
-    -- Remove sessões duplicadas antigas (pré-v2, onde grossCaloriesBurned IS NULL) geradas pelo empilhamento em trainer_webhook,
-    -- mantendo apenas o envio consolidado mais recente por (userId, date) sem afetar sessões multi-atividade Sync v2.
     WITH ranked AS (
       SELECT "id", "userId", "date", "caloriesBurned", "trainingType", "workoutTitle",
              ROW_NUMBER() OVER (PARTITION BY "userId", "date" ORDER BY "createdAt" DESC, "id" DESC) AS rn,
@@ -181,7 +205,6 @@ BEGIN
 
   -- 5. AiReport
   IF to_regclass('"AiReport"') IS NOT NULL THEN
-    ALTER TABLE "AiReport" ADD COLUMN IF NOT EXISTS "userId" TEXT;
     IF owner_id IS NOT NULL THEN
       UPDATE "AiReport" SET "userId" = owner_id WHERE "userId" IS NULL;
     END IF;
@@ -200,7 +223,6 @@ BEGIN
 
   -- 6. FoodItem
   IF to_regclass('"FoodItem"') IS NOT NULL THEN
-    ALTER TABLE "FoodItem" ADD COLUMN IF NOT EXISTS "userId" TEXT;
     IF owner_id IS NOT NULL THEN
       UPDATE "FoodItem" SET "userId" = owner_id WHERE "userId" IS NULL;
     END IF;
@@ -211,6 +233,7 @@ BEGIN
       ALTER TABLE "FoodItem" ADD CONSTRAINT "FoodItem_userId_fkey"
         FOREIGN KEY ("userId") REFERENCES "AppUser"("id") ON DELETE CASCADE ON UPDATE CASCADE;
     END IF;
+    ALTER TABLE "FoodItem" DROP CONSTRAINT IF EXISTS "FoodItem_barcode_key";
     DROP INDEX IF EXISTS "FoodItem_barcode_key";
     DROP INDEX IF EXISTS "FoodItem_name_idx";
     CREATE UNIQUE INDEX IF NOT EXISTS "FoodItem_userId_barcode_key" ON "FoodItem"("userId", "barcode");
@@ -220,7 +243,6 @@ BEGIN
 
   -- 7. Meal
   IF to_regclass('"Meal"') IS NOT NULL THEN
-    ALTER TABLE "Meal" ADD COLUMN IF NOT EXISTS "userId" TEXT;
     IF owner_id IS NOT NULL THEN
       UPDATE "Meal" SET "userId" = owner_id WHERE "userId" IS NULL;
     END IF;
@@ -237,7 +259,6 @@ BEGIN
 
   -- 8. MealItem
   IF to_regclass('"MealItem"') IS NOT NULL THEN
-    ALTER TABLE "MealItem" ADD COLUMN IF NOT EXISTS "userId" TEXT;
     UPDATE "MealItem" mi
       SET "userId" = m."userId"
       FROM "Meal" m

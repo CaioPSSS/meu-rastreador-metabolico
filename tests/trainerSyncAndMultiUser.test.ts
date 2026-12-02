@@ -1,9 +1,12 @@
 import crypto from 'crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createSessionToken, parseSessionToken } from '@/lib/auth';
 import { getExerciseCalorieSummary } from '@/lib/metabolicAlgo';
 import { resolveTrainerTargetUser } from '@/lib/serverAuth';
 import { syncTrainerDailyActivity, type TrainerSyncStore, type TrainerSyncTxStore } from '@/lib/trainerSyncService';
+import { splitSqlStatements } from '../scripts/prepush-safe-migration.mjs';
 
 function createMemoryTrainerStore(): {
   store: TrainerSyncStore;
@@ -357,5 +360,34 @@ describe('Trainer Sync v2 & Multi-User Isolation (Regressão Bugs A/B + Multi-Us
 
     const validToken = createSessionToken({ id: member.id, email: member.email, role: 'member' });
     expect(parseSessionToken(validToken)?.userId).toBe('user_member_2');
+  });
+
+  it('divide migration.sql em comandos individuais válidos para prepared statements (sem erro 42601)', () => {
+    const migrationPath = path.resolve(
+      process.cwd(),
+      'prisma/migrations/20261128000000_multiuser_sync_v2/migration.sql',
+    );
+    const sql = fs.readFileSync(migrationPath, 'utf8');
+    const statements: string[] = splitSqlStatements(sql);
+
+    // Deve produzir múltiplos comandos top-level (DO $$, CREATE TABLE, CREATE INDEX, ALTER TABLE..., DO $$)
+    expect(statements.length).toBeGreaterThanOrEqual(20);
+    // O primeiro bloco DO $$ deve estar intacto (começa com DO $$ e termina com END $$)
+    expect(statements[0]).toContain('CREATE TYPE "UserRole"');
+    expect(statements[0]).toMatch(/END\s+\$\$$/);
+    // O último bloco DO $$ com backfill e deduplicação também deve permanecer unido
+    const lastStmt = statements[statements.length - 1];
+    expect(lastStmt).toContain('owner_bootstrap');
+    expect(lastStmt).toMatch(/END\s+\$\$$/);
+
+    // Nenhum comando não-DO deve conter ';' residual fora de aspas/comentários
+    for (const stmt of statements) {
+      const trimmed = stmt.replace(/^(\s*--[^\n]*\n)+/, '').trim();
+      expect(trimmed.length).toBeGreaterThan(0);
+      if (!trimmed.startsWith('DO ')) {
+        const withoutComments = trimmed.replace(/--[^\n]*/g, '').replace(/'[^']*'/g, '');
+        expect(withoutComments).not.toContain(';');
+      }
+    }
   });
 });
